@@ -33,6 +33,27 @@ Describe 'Target statistics' {
         $target.Sent | Should -Be 5
     }
 
+    It 'inverts success and failure for negative checks and averages only the inverted successes' {
+        $target.Expect = 'fail'
+        $success = [PingResult]::new($true, [PingErrorCode]::Success, 12, 64)
+        $failure = [PingResult]::new()
+        $failure.Detail = 'Timeout'
+        $target.ConsumeResult($failure)
+        $target.State | Should -BeTrue
+        $target.RTT | Should -Be 0
+        $target.TTL | Should -Be 0
+        $target.Loss | Should -Be 0
+        $target.ConsumeResult($success)
+        $target.State | Should -BeFalse
+        $target.Detail | Should -Be 'Unexpected success'
+        $target.RTT | Should -Be 0
+        $target.TTL | Should -Be 0
+        $target.Average | Should -Be 0
+        $target.LossRate | Should -Be 50
+        ($target.ResultHistory -join '') | Should -Be 'X-'
+        $success.Success | Should -BeTrue
+    }
+
     It 'resets statistics without changing protocol or in-flight ownership' {
         $target.Protocol = 'tcp'
         $target.TcpPort = 443

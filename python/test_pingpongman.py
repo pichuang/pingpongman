@@ -76,6 +76,41 @@ class DatagramResponder(asyncio.DatagramProtocol):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_shared_syntax_fixture(self):
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "shared-syntax.conf"
+        with fixture.open(encoding="ascii") as config:
+            targets = pingpongman.PingPongMan.gettargetlist(config)
+        normalized = []
+        for name, addr, relay, source, tcp, check, expect, cert, sni in targets:
+            self.assertFalse(relay)
+            self.assertIsNone(source)
+            if name == "---":
+                self.assertIsNone(addr)
+                normalized.append("---")
+                continue
+            port, spec = pingpongman.parse_tcp_options(tcp, check)
+            kind = spec[0] if spec else ("tcp" if port else "icmp")
+            path = response = dns_name = dns_prefix = ""
+            if kind in ("http", "https") and len(spec) > 1:
+                _, path, response = spec
+            elif kind == "dns":
+                _, dns_name, dns_prefix = check.split(",")
+            normalized.append("|".join((name, addr, kind, str(port or ""), path,
+                                        response, cert or "", sni or "", dns_name,
+                                        dns_prefix, expect)))
+        self.assertEqual(normalized, [
+            "echo|192.0.2.1|icmp||||||||ok",
+            "echo-v6|2001:db8::1|icmp||||||||ok",
+            "---",
+            "connect|service.example.com|tcp|1|||||||fail",
+            "status|2001:db8::2|http|65535|/health/live?value=a%2Fb|204|||||ok",
+            "tls|tls.example.com|https|443|||skip||||ok",
+            "tls-sni|192.0.2.10|https|8443|||skip|tls.example.com|||ok",
+            "body|2001:db8::3|https|443|/health?a=b|a=b,ready|verify|tls.example.com|||ok",
+            "resolve|192.0.2.53|dns|53|||||query.example.com|192.0.2.|ok",
+            "resolve-any|2001:db8::53|dns|53|||||query.example.com.|*|fail",
+        ])
+
     def test_native_targets_normalize(self):
         for line, addr, port, check, cert, sni in (
             (f"{HOST} via=tcp port=1", HOST, 1, None, None, None),

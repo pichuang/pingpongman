@@ -17,16 +17,32 @@ BeforeAll {
 
     function New-TestPending {
         [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Creates deterministic in-memory test state.')]
-        param([PingTarget]$Target, [string]$Phase = 'dns', [double]$TimeoutMs = 1000)
+        param([PingTarget]$Target, [string]$Phase = 'resolve', [double]$TimeoutMs = 1000)
         $completion = [System.Threading.Tasks.TaskCompletionSource[object]]::new()
         $entry = [pscustomobject]@{
             Target = $Target; Clock = [Diagnostics.Stopwatch]::StartNew(); TimeoutMs = $TimeoutMs
-            Task = $completion.Task; Phase = $Phase; Client = $null; Request = $null
-            Cancellation = $null; Ping = $null; Done = $false; Result = $null
+            Task = $completion.Task; Phase = $Phase; Client = $null; Stream = $null; Udp = $null
+            Ping = $null; Done = $false; Result = $null
             Disposed = $false; Addresses = @(); AddressIndex = 0; Completion = $completion
+            ConnectStart = 0.0; ConnectDeadline = 2000.0; ConnectRtt = 0.0
         }
         $Target.Pending = $entry
         return $entry
+    }
+
+    function Get-TestDnsReply {
+        param([byte[]]$Query, [string[]]$Addresses, [bool]$Truncated)
+        $reply = [System.Collections.Generic.List[byte]]::new()
+        $reply.AddRange($Query)
+        $reply[2] = 0x81
+        if ($Truncated) { $reply[2] = 0x83 }
+        $reply[3] = 0x80
+        $reply[7] = $Addresses.Count
+        foreach ($address in $Addresses) {
+            $reply.AddRange([byte[]]@(0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4))
+            $reply.AddRange(([System.Net.IPAddress]::Parse($address)).GetAddressBytes())
+        }
+        return ,$reply.ToArray()
     }
 }
 
@@ -59,14 +75,16 @@ Describe 'Native asynchronous probe lifecycle' {
         $target.Pending | Should -BeNullOrEmpty
         $entry.Disposed | Should -BeTrue
     }
-    It 'returns HTTP status after headers without waiting for the body: <Status>' -TestCases @(
-        @{ Status = 200; Expected = $true }
-        @{ Status = 302; Expected = $true }
-        @{ Status = 404; Expected = $false }
-        @{ Status = 503; Expected = $false }
+    It 'checks the first HTTP status <Status> against <Code> without reading the body or following redirects' -TestCases @(
+        @{ Status = 100; Code = 100; Passed = $true }
+        @{ Status = 200; Code = 204; Passed = $false }
+        @{ Status = 302; Code = 200; Passed = $false }
+        @{ Status = 302; Code = 302; Passed = $true }
+        @{ Status = 404; Code = 404; Passed = $true }
+        @{ Status = 599; Code = 599; Passed = $true }
     ) {
-        param($Status, $Expected)
-        $target = (Read-PingPongManConfig -Text "local http://127.0.0.1/test?value=a%2Fb via=http port=$port")[0]
+        param($Status, $Code, $Passed)
+        $target = (Read-PingPongManConfig -Text "local 127.0.0.1/test?value=a%2Fb,$Code via=http port=$port")[0]
         $entry = New-Probe $target -TimeoutSeconds 2
         $accepted = $listener.AcceptTcpClientAsync()
         $request = [System.Text.StringBuilder]::new()
@@ -80,8 +98,10 @@ Describe 'Native asynchronous probe lifecycle' {
                     $null = $request.Append([Text.Encoding]::ASCII.GetString($buffer, 0, $count))
                     if ($request.ToString().Contains("`r`n`r`n")) {
                         $request.ToString() | Should -Match '^GET /test\?value=a%2Fb HTTP/1.1'
+                        $request.ToString() | Should -Match "Host: 127\.0\.0\.1:$port`r`n"
                         # Intentionally omit the advertised response body.
-                        $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $Status Test`r`nContent-Length: 100000`r`nConnection: close`r`n`r`n")
+                        Start-Sleep -Milliseconds 80
+                        $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $Status Test`r`nLocation: /final`r`nContent-Length: 100000`r`nConnection: close`r`n`r`n")
                         $stream.Write($bytes, 0, $bytes.Length)
                         $request.Clear() | Out-Null
                     }
@@ -89,128 +109,195 @@ Describe 'Native asynchronous probe lifecycle' {
             }
         }
         Wait-TestProbe $entry $server
-        $entry.Result.Success | Should -Be $Expected
+        $entry.Result.Success | Should -Be $Passed
         $entry.Result.StatusCode | Should -Be $Status
         $entry.Result.Detail | Should -Be "HTTP $Status"
-        $entry.Clock.Elapsed.TotalSeconds | Should -BeLessThan 2
+        if ($Passed) {
+            $entry.Result.RTT | Should -Be $entry.ConnectRtt
+            ($entry.Clock.Elapsed.TotalMilliseconds - $entry.Result.RTT) | Should -BeGreaterOrEqual 80
+        }
+        $listener.Pending() | Should -BeFalse
         $entry.Disposed | Should -BeTrue
         $target.Pending | Should -BeNullOrEmpty
     }
-    It 'follows a redirect and measures through final headers' {
-        $entry = New-Probe ((Read-PingPongManConfig -Text "local http://127.0.0.1:$port/start")[0]) -TimeoutSeconds 3
-        $paths = [System.Collections.Generic.List[string]]::new()
-        $server = {
-            if ($listener.Pending()) {
-                $client = $listener.AcceptTcpClient()
-                $clients.Add($client)
-            }
-            foreach ($client in $clients) {
-                $stream = $client.GetStream()
-                if ($stream.DataAvailable) {
-                    $buffer = New-Object byte[] 4096
-                    $count = $stream.Read($buffer, 0, $buffer.Length)
-                    $request = [Text.Encoding]::ASCII.GetString($buffer, 0, $count)
-                    if ($request -match '^GET (/[^ ]*) ') {
-                        $paths.Add($Matches[1])
-                        if ($Matches[1] -eq '/start') {
-                            $response = "HTTP/1.1 302 Found`r`nLocation: /final`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
-                        } else {
-                            Start-Sleep -Milliseconds 80
-                            $response = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
-                        }
-                        $bytes = [Text.Encoding]::ASCII.GetBytes($response)
-                        $stream.Write($bytes, 0, $bytes.Length)
-                    }
-                }
-            }
-        }
-        Wait-TestProbe $entry $server
-        $entry.Result.Success | Should -BeTrue
-        $entry.Result.StatusCode | Should -Be 204
-        $entry.Result.RTT | Should -BeGreaterOrEqual 80
-        ($paths -join ',') | Should -Be '/start,/final'
-    }
-    It 'bounds redirect loops' {
-        $entry = New-Probe ((Read-PingPongManConfig -Text "local http://127.0.0.1:$port/loop")[0]) -TimeoutSeconds 3
-        $requests = [System.Collections.Generic.List[string]]::new()
-        $server = {
-            if ($listener.Pending()) { $clients.Add($listener.AcceptTcpClient()) }
-            foreach ($client in $clients) {
-                $stream = $client.GetStream()
-                if ($stream.DataAvailable) {
-                    $buffer = New-Object byte[] 4096
-                    $count = $stream.Read($buffer, 0, $buffer.Length)
-                    $requests.Add([Text.Encoding]::ASCII.GetString($buffer, 0, $count))
-                    $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 302 Found`r`nLocation: /loop`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
-                    $stream.Write($bytes, 0, $bytes.Length)
-                }
-            }
-        }
-        Wait-TestProbe $entry $server
-        $requests.Count | Should -BeLessOrEqual 6
-        $requests.Count | Should -BeGreaterThan 1
-        # Runtimes either return the final 302 or reject excessive redirects.
-        if ($entry.Result.Success) { $entry.Result.StatusCode | Should -Be 302 }
-        else { $entry.Result.Detail | Should -Not -BeNullOrEmpty }
-    }
     It 'times out an HTTP server that sends no headers and disposes resources' {
-        $target = (Read-PingPongManConfig -Text "local http://127.0.0.1:$port/")[0]
+        $target = (Read-PingPongManConfig -Text "local 127.0.0.1/,200 via=http port=$port")[0]
         $entry = New-Probe $target -TimeoutSeconds 0.15
         Wait-TestProbe $entry
         $entry.Result.Success | Should -BeFalse
         $entry.Clock.Elapsed.TotalMilliseconds | Should -BeLessThan 1500
         $entry.Disposed | Should -BeTrue
-        if ($target.Pending) { Wait-TestProbe $entry; $null = Clear-ProbeTask $entry }
+        $entry.Result.Detail | Should -Be 'Timeout'
     }
-    It 'rejects an untrusted HTTPS certificate without modifying global TLS policy' {
-        $savedProtocol = [System.Net.ServicePointManager]::SecurityProtocol
-        $savedCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
-        $rsa = $null
+}
+
+Describe 'TLS and HTTPS probes over loopback' {
+    BeforeAll {
         if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             $rsa = [System.Security.Cryptography.RSACryptoServiceProvider]::new(2048)
         } else {
             $rsa = [System.Security.Cryptography.RSA]::Create()
             $rsa.KeySize = 2048
         }
-        $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
-            'CN=localhost', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
-            [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
-        $generated = $request.CreateSelfSigned([DateTimeOffset]::Now.AddMinutes(-1), [DateTimeOffset]::Now.AddMinutes(5))
-        # Importing PFX gives Schannel an owned, accessible private key on Windows.
-        $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-            $generated.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx),
-            '', [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
-        $generated.Dispose()
-        $ssl = $null
-        $authentication = $null
         try {
-            $entry = New-Probe ((Read-PingPongManConfig -Text "local https://127.0.0.1:$port/")[0]) -TimeoutSeconds 15
-            $server = {
-                if ($listener.Pending() -and $clients.Count -eq 0) {
-                    $clients.Add($listener.AcceptTcpClient())
-                    $script:testSsl = [System.Net.Security.SslStream]::new($clients[0].GetStream(), $false)
-                    $script:testAuthentication = $script:testSsl.AuthenticateAsServerAsync($certificate, $false,
-                        [System.Security.Authentication.SslProtocols]::Tls12, $false)
-                }
-                if ($script:testAuthentication -and $script:testAuthentication.IsFaulted) {
-                    $null = $script:testAuthentication.Exception
-                    $script:testSsl.Dispose()
+            $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                'CN=localhost', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+                [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $generated = $request.CreateSelfSigned([DateTimeOffset]::Now.AddMinutes(-1), [DateTimeOffset]::Now.AddMinutes(10))
+            try {
+                # Import the PFX to give Schannel an accessible private key on Windows.
+                $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                    $generated.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx),
+                    '', [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+            } finally { $generated.Dispose() }
+        } finally { $rsa.Dispose() }
+    }
+    AfterAll {
+        if ($certificate) { $certificate.Dispose() }
+    }
+    BeforeEach {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $server = @{ Client = $null; Stream = $null; Authentication = $null; Read = $null; Write = $null }
+    }
+    AfterEach {
+        if ($server.Client) { $server.Client.Dispose() }
+        if ($server.Stream) { $server.Stream.Dispose() }
+        foreach ($task in @($server.Authentication, $server.Read, $server.Write)) {
+            if ($task -and $task.IsFaulted) { $null = $task.Exception }
+        }
+        $listener.Stop()
+    }
+    It 'checks self-signed TLS and HTTPS: <Scenario>' -TestCases @(
+        @{ Scenario = 'handshake only, default skip'; Options = 'localhost'; Result = $true }
+        @{ Scenario = 'handshake only, verify'; Options = 'localhost cert=verify'; Result = $false }
+        @{ Scenario = 'length-delimited body'; Body = "Content-Length: 5`r`n`r`nReady"; Status = 200; Result = $true }
+        @{ Scenario = 'case-sensitive body'; Body = "Content-Length: 5`r`n`r`nready"; Status = 200; Result = $false }
+        @{ Scenario = 'expected bytes beyond Content-Length'; Body = "Content-Length: 1`r`n`r`n-Ready"; Status = 200; Result = $false }
+        @{ Scenario = 'match across chunks'; Body = "Transfer-Encoding: chunked`r`n`r`n2;x=y`r`nRe`r`n3`r`nady`r`n0`r`n`r`n"; Status = 200; Result = $true }
+        @{ Scenario = 'no match after last chunk'; Body = "Transfer-Encoding: chunked`r`nX-Header: Ready`r`n`r`n1`r`n-`r`n0;x=y`r`n`r`n"; Status = 200; Result = $false }
+        @{ Scenario = 'close-delimited streaming body'; Body = "Connection: close`r`n`r`nReady"; Status = 200; Result = $true }
+        @{ Scenario = 'matching body but wrong status'; Body = "Content-Length: 5`r`n`r`nReady"; Status = 503; Result = $false }
+    ) {
+        param($Options, $Result, $Body, $Status)
+        $savedProtocol = [System.Net.ServicePointManager]::SecurityProtocol
+        $savedCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+        $address = '127.0.0.1'
+        if ($Body) { $address += '/health,Ready' }
+        $entry = New-Probe ((Read-PingPongManConfig -Text "local $address via=https port=$port $Options")[0]) -TimeoutSeconds 10
+        $buffer = [byte[]]::new(4096)
+        $requestText = [Text.StringBuilder]::new()
+        Wait-TestProbe $entry {
+            if ($listener.Pending() -and -not $server.Client) {
+                $server.Client = $listener.AcceptTcpClient()
+                $server.Stream = [System.Net.Security.SslStream]::new($server.Client.GetStream(), $false)
+                $server.Authentication = $server.Stream.AuthenticateAsServerAsync($certificate, $false,
+                    [System.Security.Authentication.SslProtocols]::Tls12, $false)
+            }
+            if (-not $Body -or -not $server.Authentication -or -not $server.Authentication.IsCompleted -or $server.Write) { return }
+            $null = $server.Authentication.GetAwaiter().GetResult()
+            if ($server.Read -and $server.Read.IsCompleted) {
+                $length = $server.Read.GetAwaiter().GetResult()
+                $length | Should -BeGreaterThan 0
+                $null = $requestText.Append([Text.Encoding]::ASCII.GetString($buffer, 0, $length))
+                $server.Read = $null
+                if ($requestText.ToString().Contains("`r`n`r`n")) {
+                    $requestText.ToString() | Should -Match "^GET /health HTTP/1.1`r`nHost: 127\.0\.0\.1:$port`r`n"
+                    $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $Status Test`r`n$Body")
+                    $server.Write = $server.Stream.WriteAsync($bytes, 0, $bytes.Length)
+                    return
                 }
             }
-            Wait-TestProbe $entry $server
-            $entry.Result.Success | Should -BeFalse
-            $entry.Result.Detail | Should -Match 'certificate|SSL|TLS|trust|secure|authentication'
-            [System.Net.ServicePointManager]::SecurityProtocol | Should -Be $savedProtocol
-            [object]::ReferenceEquals([System.Net.ServicePointManager]::ServerCertificateValidationCallback, $savedCallback) | Should -BeTrue
+            if (-not $server.Read) { $server.Read = $server.Stream.ReadAsync($buffer, 0, $buffer.Length) }
+        }
+        $entry.Result.Success | Should -Be $Result -Because $entry.Result.Detail
+        $entry.Result.StatusCode | Should -Be ([int]$Status)
+        if (-not $Body) {
+            if ($Result) { $entry.Result.Detail | Should -Be 'TLS handshake succeeded' }
+            else { $entry.Result.Detail | Should -Match 'certificate|SSL|TLS|trust|secure|authentication' }
+        }
+        [System.Net.ServicePointManager]::SecurityProtocol | Should -Be $savedProtocol
+        [object]::ReferenceEquals([System.Net.ServicePointManager]::ServerCertificateValidationCallback, $savedCallback) | Should -BeTrue
+    }
+    It 'sends the configured SNI in ClientHello when connecting to an IP with cert=skip' {
+        $entry = New-Probe ((Read-PingPongManConfig -Text "local 127.0.0.1 via=https port=$port cert=skip tls.example.com")[0])
+        $hello = [Text.StringBuilder]::new()
+        $buffer = [byte[]]::new(4096)
+        Wait-TestProbe $entry {
+            if ($listener.Pending() -and -not $server.Client) { $server.Client = $listener.AcceptTcpClient() }
+            if ($server.Client -and -not $hello.ToString().Contains('tls.example.com')) {
+                $stream = $server.Client.GetStream()
+                if ($stream.DataAvailable) {
+                    $count = $stream.Read($buffer, 0, $buffer.Length)
+                    $null = $hello.Append([Text.Encoding]::ASCII.GetString($buffer, 0, $count))
+                    if ($hello.ToString().Contains('tls.example.com')) { $server.Client.Dispose() }
+                }
+            }
+        }
+        $hello.ToString() | Should -Match 'tls\.example\.com'
+        $entry.Result.Success | Should -BeFalse
+    }
+}
+
+Describe 'DNS probes over loopback UDP and TCP' {
+    It 'requires A answers from both transports: <Scenario>' -TestCases @(
+        @{ Scenario = 'all answers match'; Prefix = '192.0.2.'; UdpAnswers = @('192.0.2.1'); TcpAnswers = @('192.0.2.2', '192.0.2.3'); Passed = $true }
+        @{ Scenario = 'wildcard, nonempty'; Prefix = '*'; UdpAnswers = @('192.0.2.1'); TcpAnswers = @('203.0.113.1'); Passed = $true }
+        @{ Scenario = 'wildcard, empty UDP'; Prefix = '*'; UdpAnswers = @(); TcpAnswers = @('192.0.2.1'); Passed = $false }
+        @{ Scenario = 'UDP mismatch'; Prefix = '192.0.2.'; UdpAnswers = @('203.0.113.1'); TcpAnswers = @('192.0.2.1'); Passed = $false }
+        @{ Scenario = 'one TCP answer mismatches'; Prefix = '192.0.2.'; UdpAnswers = @('192.0.2.1'); TcpAnswers = @('192.0.2.2', '203.0.113.1'); Passed = $false }
+        @{ Scenario = 'truncated UDP'; Prefix = '*'; UdpAnswers = @('192.0.2.1'); TcpAnswers = @('192.0.2.1'); Truncated = $true; Passed = $false }
+    ) {
+        param($Prefix, $UdpAnswers, $TcpAnswers, $Truncated, $Passed)
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $server = @{
+            Client = $null; Datagram = $null; Frame = $null; Offset = 0
+            UdpAnswers = $UdpAnswers; TcpAnswers = $TcpAnswers; Truncated = [bool]$Truncated
+        }
+        $udp = $null
+        try {
+            $port = $listener.LocalEndpoint.Port
+            $udp = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $port))
+            $receive = $udp.ReceiveAsync()
+            $entry = New-Probe ((Read-PingPongManConfig -Text "resolver 127.0.0.1 via=dns port=$port query.example.com,$Prefix")[0])
+            $tcpRequest = [System.Collections.Generic.List[byte]]::new()
+            $buffer = [byte[]]::new(512)
+            Wait-TestProbe $entry {
+                if ($listener.Pending() -and -not $server.Client) { $server.Client = $listener.AcceptTcpClient() }
+                if ($receive.IsCompleted -and -not $server.Datagram) {
+                    $server.Datagram = $receive.GetAwaiter().GetResult()
+                    $message = Get-TestDnsReply $server.Datagram.Buffer $server.UdpAnswers $server.Truncated
+                    $null = $udp.Send($message, $message.Length, $server.Datagram.RemoteEndPoint)
+                }
+                if (-not $server.Client) { return }
+                $stream = $server.Client.GetStream()
+                if ($stream.DataAvailable) {
+                    $count = $stream.Read($buffer, 0, $buffer.Length)
+                    $tcpRequest.AddRange([byte[]]$buffer[0..($count - 1)])
+                }
+                if (-not $server.Frame -and $tcpRequest.Count -ge 2 -and $tcpRequest.Count -eq 2 + 256 * $tcpRequest[0] + $tcpRequest[1]) {
+                    $reply = Get-TestDnsReply $tcpRequest.GetRange(2, $tcpRequest.Count - 2).ToArray() $server.TcpAnswers $false
+                    $server.Frame = [byte[]](@(0, $reply.Length) + $reply)
+                }
+                if ($server.Frame -and $server.Offset -lt $server.Frame.Length) {
+                    # Fragment the two-byte length prefix and the payload across reads.
+                    $count = $server.Frame.Length - $server.Offset
+                    if ($server.Offset -lt 2) { $count = $server.Offset + 1 }
+                    $stream.Write($server.Frame, $server.Offset, $count)
+                    $server.Offset += $count
+                }
+            }
+            $entry.Result.Success | Should -Be $Passed -Because $entry.Result.Detail
+            $server.Datagram | Should -Not -BeNullOrEmpty
+            [BitConverter]::ToString($tcpRequest.ToArray(), 2) | Should -Be ([BitConverter]::ToString($server.Datagram.Buffer))
+            [BitConverter]::ToString($server.Datagram.Buffer, 2) |
+                Should -Be '01-00-00-01-00-00-00-00-00-00-05-71-75-65-72-79-07-65-78-61-6D-70-6C-65-03-63-6F-6D-00-00-01-00-01'
         } finally {
-            $ssl = $script:testSsl
-            $authentication = $script:testAuthentication
-            if ($ssl) { $ssl.Dispose() }
-            if ($authentication -and $authentication.IsFaulted) { $null = $authentication.Exception }
-            $certificate.Dispose()
-            $rsa.Dispose()
-            $script:testSsl = $null
-            $script:testAuthentication = $null
+            if ($server.Client) { $server.Client.Dispose() }
+            if ($udp) { $udp.Dispose() }
+            $listener.Stop()
         }
     }
 }
@@ -236,7 +323,7 @@ Describe 'Independent completions and bounded cancellation' {
         }
     }
     It 'completes fast targets without waiting for unrelated slow ones' {
-        $fast = New-TestPending ([PingTarget]::new('fast', 'localhost')) -Phase tcp
+        $fast = New-TestPending ((Read-PingPongManConfig -Text 'fast localhost via=tcp port=80')[0]) -Phase tcp
         $slow = New-TestPending ([PingTarget]::new('slow', 'localhost')) -TimeoutMs 100
         $fast.Completion.SetResult($null)
         Update-Probe $fast
@@ -261,17 +348,32 @@ Describe 'Independent completions and bounded cancellation' {
         $target.Pending | Should -BeNullOrEmpty
         $entry.Result.Detail | Should -Be 'Timeout'
     }
-    It 'disposes a late HTTP response after cancellation without a second result' {
-        $target = [PingTarget]::new('late', 'http://localhost/')
-        $entry = New-TestPending $target -Phase http -TimeoutMs 1
-        Wait-TestProbe $entry
-        $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::OK)
-        $response.Content = [System.Net.Http.StringContent]::new('body')
-        $entry.Completion.SetResult($response)
+    It 'caps TCP connection time independently of the overall deadline and ignores its late success' {
+        $target = (Read-PingPongManConfig -Text 'late localhost via=tcp port=80')[0]
+        $entry = New-TestPending $target -Phase tcp -TimeoutMs 3000
+        $entry.ConnectDeadline = 0
+        Update-Probe $entry
+        $entry.Result.Detail | Should -Be 'TCP connect timeout'
+        $entry.Disposed | Should -BeTrue
+        $entry.Completion.SetResult($null)
         Update-Probe $entry
         $target.Pending | Should -BeNullOrEmpty
-        { $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() } | Should -Throw
-        $entry.Result.Detail | Should -Be 'Timeout'
+        $entry.Result.Success | Should -BeFalse
+    }
+    It 'skips hostname resolution for literal IPv4 and IPv6 and applies protocol deadlines' {
+        Mock Initialize-ResolvedProbe {}
+        foreach ($line in @('ipv4 192.0.2.1', 'ipv6 2001:db8::1', 'web [2001:db8::2]/,200 via=http port=80')) {
+            $target = (Read-PingPongManConfig -Text $line)[0]
+            $entry = New-Probe $target
+            $entry.Addresses.Count | Should -Be 1
+            $entry.Addresses[0].ToString() | Should -Be $target.Address
+            $entry.Task | Should -BeNullOrEmpty
+            if ($target.Protocol -eq 'icmp') { $entry.TimeoutMs | Should -Be 1000 }
+            else { $entry.TimeoutMs | Should -Be 3000 }
+            Complete-Probe $entry -Detail 'Stopped'
+            (New-Probe $target -TimeoutSeconds 1.5).TimeoutMs | Should -Be 1500
+        }
+        Should -Invoke Initialize-ResolvedProbe -Times 6 -Exactly
     }
     It 'retries another resolved TCP address after an individual connect failure' {
         $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -298,15 +400,12 @@ Describe 'Shared sequential and concurrent scheduler' {
             param($Target)
             New-TestPending $Target -Phase tcp
         }
-        $targets = @(
-            [PingTarget]::new('first', 'localhost'), [Separator]::new(),
-            [PingTarget]::new('offscreen', 'localhost')
-        )
+        $targets = (Read-PingPongManConfig -Text "first localhost via=tcp port=80`n---`noffscreen localhost via=tcp port=80").ToArray()
     }
     It 'probes every target regardless of viewport in concurrent mode' {
         $ui = [ConsoleUI]::new()
         $ui.SetSize(80, 6, 3)
-        $monitor = New-MonitorState $targets -Concurrent $true -IntervalSeconds 60
+        $monitor = New-MonitorState $targets -IntervalSeconds 60
         Invoke-MonitorTick $monitor
         $monitor.Active.Count | Should -Be 2
         foreach ($entry in $monitor.Active) { $entry.Completion.SetResult($null) }
@@ -330,52 +429,26 @@ Describe 'Shared sequential and concurrent scheduler' {
         $targets[0].Sent | Should -Be 1
         $targets[2].Sent | Should -Be 1
     }
-    It 'schedules the exact five-line sample and separates same-name HTTPS state, history and logs' {
-        $text = @'
-blackair-icmp  ifconfig.blackair.io
-blackair-tcp   ifconfig.blackair.io          via=tcp port=443
-blackair-http  http://ifconfig.blackair.io/ via=http port=80
-blackair-https https://ifconfig.blackair.io/ via=https port=443
-blackair-https https://ifconfig.blackair.io/ip via=https port=443
-'@
-        Mock New-Probe {
-            param($Target)
-            New-TestPending $Target -Phase tcp -TimeoutMs 30000
-        }
-        $targets = Read-PingPongManConfig -Text $text
-        $monitor = New-MonitorState $targets.ToArray() -Concurrent $true -IntervalSeconds 60 -LogDirectory $TestDrive
-        Invoke-MonitorTick $monitor
-        $monitor.Active.Count | Should -Be 5
-        Should -Invoke New-Probe -Times 5 -Exactly
-        for ($i = 0; $i -lt $monitor.Active.Count; $i++) {
-            $entry = $monitor.Active[$i]
-            if ($entry.Target.Protocol -in @('http', 'https')) {
-                $entry.Phase = 'http'
-                $status = [System.Net.HttpStatusCode]::OK
-                if ($i -eq 4) { $status = [System.Net.HttpStatusCode]::NotFound }
-                $entry.Completion.SetResult([System.Net.Http.HttpResponseMessage]::new($status))
-            } else {
-                $entry.Completion.SetResult($null)
+    It 'keeps same-name HTTPS probe statistics, history, and logs independent' {
+        Mock Update-Probe {
+            param($Entry)
+            if ($Entry.Task.IsCompleted) {
+                Complete-Probe $Entry -Detail 'Test result' -Success $Entry.Task.Result -Rtt 12.5
             }
         }
+        $targets = Read-PingPongManConfig -Text "web web.example.com via=https port=443`nweb web.example.com/ip,ready via=https port=443"
+        $monitor = New-MonitorState $targets.ToArray() -Concurrent $true -IntervalSeconds 60 -LogDirectory $TestDrive
         Invoke-MonitorTick $monitor
-        $targets[3].Name | Should -Be $targets[4].Name
-        $targets[3].State | Should -BeTrue
-        $targets[4].State | Should -BeFalse
-        $targets[3].ResultHistory.Count | Should -Be 1
-        $targets[3].ResultHistory[0] | Should -Match '^[1-8]$'
-        $targets[4].ResultHistory[0] | Should -Be 'X'
-        $first = @(Get-Content (Join-Path $TestDrive 'blackair-https.jsonl') | ConvertFrom-Json)
-        $second = @(Get-Content (Join-Path $TestDrive 'blackair-https-2.jsonl') | ConvertFrom-Json)
-        $first.Count | Should -Be 1
-        $second.Count | Should -Be 1
-        $first[0].Address | Should -Be 'https://ifconfig.blackair.io/'
-        $second[0].Address | Should -Be 'https://ifconfig.blackair.io/ip'
-        $first[0].StatusCode | Should -Be 200
-        $second[0].StatusCode | Should -Be 404
-        $targets[4].Refresh()
-        $targets[3].Sent | Should -Be 1
-        $targets[4].Sent | Should -Be 0
+        $monitor.Active.Count | Should -Be 2
+        $monitor.Active[0].Completion.SetResult($true)
+        $monitor.Active[1].Completion.SetResult($false)
+        Invoke-MonitorTick $monitor
+        $targets[0].State | Should -BeTrue
+        $targets[1].State | Should -BeFalse
+        ($targets[0].ResultHistory -join '') | Should -Be '2'
+        ($targets[1].ResultHistory -join '') | Should -Be 'X'
+        Get-Content (Join-Path $TestDrive 'web') | Should -Match ' 12\.5 12\.5 1$'
+        Get-Content (Join-Path $TestDrive 'web-2') | Should -Match ' 0 0 1$'
     }
     It 'resets in-flight work without consuming old results or growing pending tasks' {
         $monitor = New-MonitorState $targets -Concurrent $true -IntervalSeconds 60
@@ -395,20 +468,24 @@ blackair-https https://ifconfig.blackair.io/ip via=https port=443
     }
 }
 
-Describe 'Structured probe logs' {
-    It 'records failure details and HTTP status in a safe per-target file' {
-        $target = (Read-PingPongManConfig -Text 'web https://example.com/')[0]
-        $result = [PingResult]::new()
-        $result.StatusCode = 503
-        $result.Detail = 'HTTP 503'
-        $target.ConsumeResult($result)
-        Write-ProbeLog $TestDrive $target
-        $record = Get-Content -LiteralPath (Join-Path $TestDrive 'web.jsonl') | ConvertFrom-Json
-        $record.Success | Should -BeFalse
-        $record.StatusCode | Should -Be 503
-        $record.Detail | Should -Be 'HTTP 503'
-        $record.Sent | Should -Be 1
-        $record.RTT | Should -Be 0
+Describe 'Shared probe log format' {
+    It 'appends local timestamps and invariant RTT, average and send count with no BOM or file extension' {
+        $target = [PingTarget]::new('log-sample', 'localhost')
+        $culture = [Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            $target.ConsumeResult([PingResult]::new($true, [PingErrorCode]::Success, 12.5, 0))
+            Write-ProbeLog $TestDrive $target
+            $target.ConsumeResult([PingResult]::new())
+            Write-ProbeLog $TestDrive $target
+        } finally { [Threading.Thread]::CurrentThread.CurrentCulture = $culture }
+        $file = Join-Path $TestDrive 'log-sample'
+        $bytes = [IO.File]::ReadAllBytes($file)
+        $records = [Text.Encoding]::ASCII.GetString($bytes).TrimEnd() -split '\r?\n'
+        $timestamp = '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}'
+        $records.Count | Should -Be 2
+        $records[0] | Should -Match "$timestamp 12\.5 12\.5 1$"
+        $records[1] | Should -Match "$timestamp 0 12\.5 2$"
     }
 
     It 'surfaces logging failures' {

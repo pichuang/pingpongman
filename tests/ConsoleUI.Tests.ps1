@@ -39,6 +39,17 @@ Describe 'Target viewport without console access' {
         1..10 | ForEach-Object { $ui.HandleKey($up, 4) }
         $ui.Offset | Should -Be 0
     }
+    It 'scrolls by row or page and jumps to either end' {
+        $ui.SetSize(80, 8, 10)
+        foreach ($step in @(
+            @([ConsoleKey]::J, 1), @([ConsoleKey]::PageDown, 4), @([ConsoleKey]::K, 3),
+            @([ConsoleKey]::End, 7), @([ConsoleKey]::PageDown, 7), @([ConsoleKey]::PageUp, 4),
+            @([ConsoleKey]::Home, 0), @([ConsoleKey]::PageUp, 0)
+        )) {
+            $ui.HandleKey([ConsoleKeyInfo]::new([char]0, $step[0], $false, $false, $false), 10)
+            $ui.Offset | Should -Be $step[1]
+        }
+    }
     It 'clips narrow and short windows without touching the final column or row' {
         foreach ($size in @(@(1, 1), @(10, 4), @(40, 8), @(80, 24), @(120, 10))) {
             $ui.SetSize($size[0], $size[1], 4)
@@ -65,6 +76,19 @@ Describe 'Target viewport without console access' {
         $line | Should -Match 'X3'
         $line | Should -Not -Match '23.0ms'
         $line | Should -Match '127.0.0.1'
+    }
+    It 'shows host and service port without paths, brackets IPv6 and marks negative targets' {
+        $list = Read-PingPongManConfig -Text "echo 2001:db8::1`nstatus server.example.com/health,200 via=http port=80`nnegative [2001:db8::2]/health,Ready via=https port=443 expect=fail"
+        $list[2].ConsumeResult([PingResult]::new())
+        $ui.SetSize(120, 10, $list.Count)
+        $lines = $ui.Render($list.ToArray(), 10, $false)
+        $lines[3] | Should -Match 'ADDRESS'
+        $lines[4] | Should -Match '2001:db8::1\s+icmp'
+        $lines[5] | Should -Match 'server\.example\.com:80\s+http'
+        $lines[6] | Should -Match '!\[2001:db8::2\]:443\s+https.*0\.0ms.*-'
+        ($lines -join "`n") | Should -Not -Match '/health|Ready'
+        $ui.SetSize(80, 10, $list.Count)
+        ($ui.Render($list.ToArray(), 10, $false))[5] | Should -Match ':80\s+http'
     }
     It 'handles reset, quit and Ctrl+C using ConsoleKey, not arrow KeyChar' {
         $ui.HandleKey([ConsoleKeyInfo]::new('r', [ConsoleKey]::R, $false, $false, $false), 4)

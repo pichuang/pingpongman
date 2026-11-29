@@ -75,6 +75,8 @@ ICMP when neither option is present. Use an IPv4 or IPv6 address or a
 hostname; hostnames are resolved for each probe, while literal IP
 addresses skip name resolution. TCP probes do not
 require `hping3` or root, and the ADDRESS column shows only `host:port`.
+The [PowerShell edition](../README.md#configuration-syntax) reads the same
+native probe syntax. For a shared file, use ASCII and PowerShell-safe target names.
 
     web      web.example.com         via=https port=443 cert=verify
     status   192.0.2.10/health,200    via=http port=8080
