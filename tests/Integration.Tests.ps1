@@ -24,7 +24,7 @@ BeforeAll {
             Task = $completion.Task; Phase = $Phase; Client = $null; Stream = $null; Udp = $null
             Ping = $null; Done = $false; Result = $null
             Disposed = $false; Addresses = @(); AddressIndex = 0; Completion = $completion
-            ConnectStart = 0.0; ConnectDeadline = 2000.0; ConnectRtt = 0.0
+            ConnectClock = [Diagnostics.Stopwatch]::new(); ConnectDeadline = 2000.0; ConnectRtt = 0.0
         }
         $Target.Pending = $entry
         return $entry
@@ -74,6 +74,16 @@ Describe 'Native asynchronous probe lifecycle' {
         $target.Sent | Should -Be 1
         $target.Pending | Should -BeNullOrEmpty
         $entry.Disposed | Should -BeTrue
+    }
+    It 'excludes a delayed poll from successful TCP RTT' {
+        $target = (Read-PingPongManConfig -Text "local 127.0.0.1 via=tcp port=$port")[0]
+        $entry = New-Probe $target
+        $entry.Task.Wait(5000) | Should -BeTrue
+        $finishedBy = $entry.Clock.Elapsed.TotalMilliseconds
+        Start-Sleep -Milliseconds 400
+        Update-Probe $entry
+        $entry.Result.Success | Should -BeTrue
+        $entry.Result.RTT | Should -BeLessOrEqual $finishedBy
     }
     It 'checks the first HTTP status <Status> against <Code> without reading the body or following redirects' -TestCases @(
         @{ Status = 100; Code = 100; Passed = $true }
@@ -303,6 +313,34 @@ Describe 'DNS probes over loopback UDP and TCP' {
 }
 
 Describe 'Independent completions and bounded cancellation' {
+    It 'lets native Ping finish even if the outer deadline is reached first' {
+        $entry = New-TestPending ([PingTarget]::new('icmp', '127.0.0.1')) -Phase icmp -TimeoutMs 0
+        Update-Probe $entry
+        $entry.Done | Should -BeFalse
+        $entry.Target.Pending | Should -Be $entry
+        $entry.Completion.SetResult([pscustomobject]@{
+            Status = [System.Net.NetworkInformation.IPStatus]::Success; Options = $null; RoundtripTime = 51
+        })
+        Update-Probe $entry
+        $entry.Result.Success | Should -BeTrue
+        $entry.Result.RTT | Should -Be 51
+        $entry.Target.Pending | Should -BeNullOrEmpty
+    }
+    It 'does not send ICMP when hostname resolution leaves no time for an echo' {
+        $entry = New-TestPending ([PingTarget]::new('icmp', 'localhost')) -TimeoutMs 0
+        $entry.Completion.SetResult([Net.IPAddress]::Loopback)
+        Update-Probe $entry
+        $entry.Result.Detail | Should -Be 'Timeout'
+        $entry.Ping | Should -BeNullOrEmpty
+    }
+    It 'consumes a completed task before checking the deadline on a late poll' {
+        $target = (Read-PingPongManConfig -Text 'tls localhost via=https port=443')[0]
+        $entry = New-TestPending $target -Phase tls -TimeoutMs 0
+        $entry.Completion.SetResult($null)
+        Update-Probe $entry
+        $entry.Result.Success | Should -BeTrue
+        $entry.Result.Detail | Should -Be 'TLS handshake succeeded'
+    }
     It 'consumes ICMP replies and failure statuses with correct RTT and TTL' {
         foreach ($success in @($true, $false)) {
             $entry = New-TestPending ([PingTarget]::new('icmp', 'localhost')) -Phase icmp
@@ -368,7 +406,7 @@ Describe 'Independent completions and bounded cancellation' {
             $entry.Addresses.Count | Should -Be 1
             $entry.Addresses[0].ToString() | Should -Be $target.Address
             $entry.Task | Should -BeNullOrEmpty
-            if ($target.Protocol -eq 'icmp') { $entry.TimeoutMs | Should -Be 1000 }
+            if ($target.Protocol -eq 'icmp') { $entry.TimeoutMs | Should -Be 2000 }
             else { $entry.TimeoutMs | Should -Be 3000 }
             Complete-Probe $entry -Detail 'Stopped'
             (New-Probe $target -TimeoutSeconds 1.5).TimeoutMs | Should -Be 1500
@@ -428,6 +466,17 @@ Describe 'Shared sequential and concurrent scheduler' {
         Invoke-MonitorTick $monitor
         $targets[0].Sent | Should -Be 1
         $targets[2].Sent | Should -Be 1
+    }
+    It 'consumes completed probes before starting synchronous log writes' {
+        Mock Write-ProbeLog {
+            $targets[0].Sent | Should -Be 1
+            $targets[2].Sent | Should -Be 1
+        }
+        $monitor = New-MonitorState $targets -IntervalSeconds 60 -LogDirectory $TestDrive
+        Invoke-MonitorTick $monitor
+        foreach ($entry in $monitor.Active) { $entry.Completion.SetResult($null) }
+        Invoke-MonitorTick $monitor
+        Should -Invoke Write-ProbeLog -Times 2 -Exactly
     }
     It 'keeps same-name HTTPS probe statistics, history, and logs independent' {
         Mock Update-Probe {

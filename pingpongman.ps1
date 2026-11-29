@@ -67,6 +67,18 @@ fail-port ifconfig.blackair.io via=tcp port=81
 
 $script:HttpWireEncoding = [Text.Encoding]::GetEncoding(28591)
 $script:AcceptAnyProbeCertificate = $null
+$script:ConnectCompletionCallback = & {
+    # An interpreted .NET delegate records completion without a PowerShell runspace.
+    $task = [Linq.Expressions.Expression]::Parameter([Threading.Tasks.Task], 'task')
+    $state = [Linq.Expressions.Expression]::Parameter([object], 'state')
+    $clock = [Linq.Expressions.Expression]::Convert($state, [Diagnostics.Stopwatch])
+    $stop = [Linq.Expressions.Expression]::Call($clock, 'Stop', [type[]]@())
+    $awaiter = [Linq.Expressions.Expression]::Call($task, 'GetAwaiter', [type[]]@())
+    $result = [Linq.Expressions.Expression]::Call($awaiter, 'GetResult', [type[]]@())
+    [Linq.Expressions.Expression]::Lambda([Action[Threading.Tasks.Task, object]],
+        [Linq.Expressions.Expression]::Block([Linq.Expressions.Expression[]]@($stop, $result)),
+        [Linq.Expressions.ParameterExpression[]]@($task, $state)).Compile($true)
+}
 
 enum PingErrorCode { Success = 0; Failed = -1 }
 
@@ -540,19 +552,28 @@ function Initialize-ProbeConnect {
     $address = $Entry.Addresses[$Entry.AddressIndex]
     $Entry.Client = [System.Net.Sockets.TcpClient]::new($address.AddressFamily)
     $Entry.Phase = 'tcp'
-    $Entry.ConnectStart = $Entry.Clock.Elapsed.TotalMilliseconds
-    $Entry.Task = $Entry.Client.ConnectAsync($address, $Entry.Target.TcpPort)
+    $Entry.ConnectClock = [Diagnostics.Stopwatch]::StartNew()
+    $task = $Entry.Client.ConnectAsync($address, $Entry.Target.TcpPort)
+    $Entry.Task = $task.ContinueWith($script:ConnectCompletionCallback, $Entry.ConnectClock,
+        [Threading.CancellationToken]::None, [Threading.Tasks.TaskContinuationOptions]::ExecuteSynchronously,
+        [Threading.Tasks.TaskScheduler]::Default)
 }
 
 function Initialize-ResolvedProbe {
     param($Entry)
     if ($Entry.Addresses.Count -eq 0) { throw 'DNS returned no addresses.' }
+    $remaining = $Entry.TimeoutMs - $Entry.Clock.Elapsed.TotalMilliseconds
+    if ($remaining -le 0) {
+        Complete-Probe $Entry -Detail 'Timeout'
+        return
+    }
     if ($Entry.Target.Protocol -eq 'icmp') {
         $Entry.Ping = [System.Net.NetworkInformation.Ping]::new()
         $Entry.Phase = 'icmp'
-        $remaining = [int][Math]::Max(1, $Entry.TimeoutMs - $Entry.Clock.Elapsed.TotalMilliseconds)
-        $Entry.Task = $Entry.Ping.SendPingAsync($Entry.Addresses[0], $remaining)
+        $Entry.Clock.Start()
+        $Entry.Task = $Entry.Ping.SendPingAsync($Entry.Addresses[0], [int][Math]::Ceiling($remaining))
     } else {
+        $Entry.Clock.Start()
         $Entry.ConnectDeadline = $Entry.Clock.Elapsed.TotalMilliseconds + 2000
         Initialize-ProbeConnect $Entry
     }
@@ -563,15 +584,15 @@ function New-Probe {
     param([PingTarget]$Target, [Nullable[double]]$TimeoutSeconds)
     if ($null -ne $Target.Pending) { throw "Probe for '$($Target.Name)' is still finishing." }
     if ($null -eq $TimeoutSeconds) {
-        if ($Target.Protocol -eq 'icmp') { $TimeoutSeconds = 1 }
+        if ($Target.Protocol -eq 'icmp') { $TimeoutSeconds = 2 }
         else { $TimeoutSeconds = 3 }
     }
     $entry = [pscustomobject]@{
-        Target = $Target; Clock = [Diagnostics.Stopwatch]::StartNew()
+        Target = $Target; Clock = [Diagnostics.Stopwatch]::new()
         TimeoutMs = $TimeoutSeconds * 1000; Task = $null; Phase = 'resolve'
         Client = $null; Stream = $null; Ping = $null; Udp = $null
         Done = $false; Result = $null; Disposed = $false
-        Addresses = @(); AddressIndex = 0; ConnectStart = 0.0; ConnectDeadline = 0.0; ConnectRtt = 0.0
+        Addresses = @(); AddressIndex = 0; ConnectClock = $null; ConnectDeadline = 0.0; ConnectRtt = 0.0
         Buffer = $null; Received = 0; DnsQuery = $null; DnsUdpPassed = $false; Http = $null
     }
     $Target.Pending = $entry
@@ -581,6 +602,7 @@ function New-Probe {
             $entry.Addresses = @($ip)
             Initialize-ResolvedProbe $entry
         } else {
+            $entry.Clock.Start()
             $entry.Task = [System.Net.Dns]::GetHostAddressesAsync($Target.Address)
         }
     } catch {
@@ -654,15 +676,22 @@ function Update-Probe {
     param($Entry)
     if ($Entry.Done) { $null = Clear-ProbeTask $Entry; return }
     $elapsed = $Entry.Clock.Elapsed.TotalMilliseconds
-    if ($elapsed -ge $Entry.TimeoutMs) {
-        Complete-Probe $Entry -Detail 'Timeout'
+    # Check completion before deadlines: a task that finished in time must not be
+    # reported as a timeout just because the main loop polled it late.
+    $completed = $null -ne $Entry.Task -and $Entry.Task.IsCompleted
+    if (-not $completed) {
+        # Ping owns the remaining timeout once sent; a second timer can discard its reply.
+        if ($Entry.Phase -eq 'icmp') { return }
+        if ($elapsed -ge $Entry.TimeoutMs) {
+            Complete-Probe $Entry -Detail 'Timeout'
+            return
+        }
+        if ($Entry.Phase -eq 'tcp' -and $elapsed -ge $Entry.ConnectDeadline) {
+            Complete-Probe $Entry -Detail 'TCP connect timeout'
+            return
+        }
         return
     }
-    if ($Entry.Phase -eq 'tcp' -and $elapsed -ge $Entry.ConnectDeadline) {
-        Complete-Probe $Entry -Detail 'TCP connect timeout'
-        return
-    }
-    if ($null -eq $Entry.Task -or -not $Entry.Task.IsCompleted) { return }
     try {
         if ($Entry.Phase -eq 'tcp' -and ($Entry.Task.IsFaulted -or $Entry.Task.IsCanceled)) {
             if ($Entry.AddressIndex + 1 -lt $Entry.Addresses.Count) {
@@ -687,7 +716,7 @@ function Update-Probe {
                     -Success ($value.Status -eq [System.Net.NetworkInformation.IPStatus]::Success)
             }
             tcp {
-                $Entry.ConnectRtt = $elapsed - $Entry.ConnectStart
+                $Entry.ConnectRtt = $Entry.ConnectClock.Elapsed.TotalMilliseconds
                 if ($Entry.Target.Protocol -eq 'tcp') {
                     Complete-Probe $Entry -Detail 'Connected' -Success $true -Rtt $Entry.ConnectRtt
                 } else {
@@ -813,13 +842,21 @@ class ConsoleUI {
         if ($targets.Count -gt 0) { $first = $this.Offset + 1 }
         $last = [Math]::Min($targets.Count, $this.Offset + $this.Capacity)
         $lines.Add($this.Fit("Rows $first-$last/$($targets.Count); 1..8 RTT, X failure, - expected failure"))
+        $nameWidth = 4
+        $addressNeed = 7
+        foreach ($t in $targets) {
+            if ($t -is [Separator]) { continue }
+            $nameWidth = [Math]::Max($nameWidth, $t.Name.Length)
+            $addressNeed = [Math]::Max($addressNeed, $t.GetDisplayAddress(40).Length)
+        }
+        $nameWidth = [Math]::Min(20, $nameWidth)
         $addressWidth = 0
-        if ($this.Width -ge 80) { $addressWidth = [Math]::Min(40, $this.Width - 63) }
+        if ($this.Width -ge 80) { $addressWidth = [Math]::Min($addressNeed, [Math]::Max(0, $this.Width - 51 - $nameWidth)) }
         if ($this.Width -lt 60) {
             $lines.Add($this.Fit('NAME  LOSS% RTT/STATUS AVG SNT'))
         } else {
-            $heading = '  NAME         PROTO LOSS% RTT/STATUS      AVG    SNT HISTORY'
-            if ($addressWidth -gt 0) { $heading = $heading.Insert(15, 'ADDRESS'.PadRight($addressWidth) + ' ') }
+            $heading = '  ' + 'NAME'.PadRight($nameWidth) + ' PROTO LOSS% RTT/STATUS      AVG    SNT HISTORY'
+            if ($addressWidth -gt 0) { $heading = $heading.Insert(3 + $nameWidth, 'ADDRESS'.PadRight($addressWidth) + ' ') }
             $lines.Add($this.Fit($heading))
         }
         for ($i = $this.Offset; $i -lt $last; $i++) {
@@ -841,15 +878,15 @@ class ConsoleUI {
             if ($null -ne $target.Pending -and -not $target.Pending.Done -and
                 (-not $blink -or $this.Step % 2 -eq 0)) { $marker = '>' }
             $name = $target.Name
-            if ($name.Length -gt 12) { $name = $name.Substring(0, 12) }
+            if ($name.Length -gt $nameWidth) { $name = $name.Substring(0, $nameWidth) }
             if ($this.Width -lt 60) {
                 $text = '{0} {1:F0}% {2} {3:F1} {4} {5}' -f $name, $target.LossRate, $status, $target.Average, $target.Sent, ($target.ResultHistory -join '')
             } else {
-                $text = '{0} {1,-12} {2,-5} {3,3:F0}% {4,-12} {5,6:F1} {6,6} {7}' -f `
-                    $marker, $name, $target.Protocol, $target.LossRate, $status, $target.Average, $target.Sent, ($target.ResultHistory -join '')
+                $text = '{0} {1} {2,-5} {3,3:F0}% {4,-12} {5,6:F1} {6,6} {7}' -f `
+                    $marker, $name.PadRight($nameWidth), $target.Protocol, $target.LossRate, $status, $target.Average, $target.Sent, ($target.ResultHistory -join '')
                 if ($addressWidth -gt 0) {
                     $address = $target.GetDisplayAddress($addressWidth)
-                    $text = $text.Insert(15, $address.PadRight($addressWidth) + ' ')
+                    $text = $text.Insert(3 + $nameWidth, $address.PadRight($addressWidth) + ' ')
                 }
             }
             $lines.Add($this.Fit($text))
@@ -861,17 +898,21 @@ class ConsoleUI {
 
 function Write-ProbeLog {
     param([string]$Directory, [PingTarget]$Target)
-    if (-not $Directory) { return }
-    $null = New-Item -ItemType Directory -Path $Directory -Force -ErrorAction Stop
     $record = [string]::Format([Globalization.CultureInfo]::InvariantCulture,
         '{0:yyyy-MM-dd HH:mm:ss.ffffff} {1:R} {2:R} {3}', [DateTime]::Now, $Target.RTT, $Target.Average, $Target.Sent)
-    Add-Content -LiteralPath (Join-Path $Directory $Target.LogName) -Value $record -Encoding ASCII -ErrorAction Stop
+    [IO.File]::AppendAllText([IO.Path]::Combine($Directory, $Target.LogName),
+        $record + [Environment]::NewLine, [Text.Encoding]::ASCII)
 }
 
 function New-MonitorState {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Creates in-memory scheduler state only.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Initializes monitoring and the requested log directory.')]
     param([object[]]$Targets, [bool]$Concurrent = $true, [double]$IntervalSeconds = 1,
         [Nullable[double]]$TimeoutSeconds, [string]$LogDirectory)
+    if ($LogDirectory) {
+        $directory = New-Item -ItemType Directory -Path $LogDirectory -Force -ErrorAction Stop
+        if ($directory -isnot [IO.DirectoryInfo]) { throw 'LogDir must be a filesystem directory.' }
+        $LogDirectory = $directory.FullName
+    }
     return [pscustomobject]@{
         Targets = @($Targets | Where-Object { $_ -is [PingTarget] }); Concurrent = $Concurrent
         IntervalMs = $IntervalSeconds * 1000; TimeoutSeconds = $TimeoutSeconds; LogDirectory = $LogDirectory
@@ -897,6 +938,8 @@ function Stop-MonitorProbe {
 
 function Invoke-MonitorTick {
     param($Monitor, [switch]$Reset)
+    $logTargets = $null
+    if ($Monitor.LogDirectory) { $logTargets = [System.Collections.Generic.List[PingTarget]]::new() }
     if ($Reset) {
         Stop-MonitorProbe $Monitor
         foreach ($target in $Monitor.Targets) { $target.Refresh() }
@@ -916,7 +959,7 @@ function Invoke-MonitorTick {
             $result = [PingResult]::new()
             $result.Detail = 'Previous probe still finishing'
             $target.ConsumeResult($result)
-            Write-ProbeLog $Monitor.LogDirectory $target
+            if ($null -ne $logTargets) { $logTargets.Add($target) }
             continue
         }
         $Monitor.Active.Add((New-Probe $target -TimeoutSeconds $Monitor.TimeoutSeconds))
@@ -926,10 +969,11 @@ function Invoke-MonitorTick {
         Update-Probe $entry
         if ($entry.Done) {
             $entry.Target.ConsumeResult($entry.Result)
-            Write-ProbeLog $Monitor.LogDirectory $entry.Target
+            if ($null -ne $logTargets) { $logTargets.Add($entry.Target) }
             $Monitor.Active.RemoveAt($i)
         }
     }
+    foreach ($target in $logTargets) { Write-ProbeLog $Monitor.LogDirectory $target }
 }
 
 function Test-PingPongManConsole {
@@ -1030,7 +1074,7 @@ Up/Down or j/k: scroll a row. PageUp/PageDown: scroll a page. Home/End: jump.
 R: reset. Q/Ctrl+C: quit. RTT history: 1..8 on success, X on failure.
 Concurrent by default. -Sync probes one at a time; -AsyncMode is compatibility-only.
 Interval: minimum round-start spacing; slow rounds do not overlap.
-Timeout: per-probe deadline including DNS (default 1s ICMP, 3s otherwise).
+Timeout: per-probe deadline including DNS (default 2s ICMP, 3s otherwise).
 TCP connect is capped at 2s and only its duration is reported as RTT.
 No modules, external tools, jobs, or compiled helper code are required.
 '@

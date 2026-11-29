@@ -90,6 +90,14 @@ Describe 'Target viewport without console access' {
         $ui.SetSize(80, 10, $list.Count)
         ($ui.Render($list.ToArray(), 10, $false))[5] | Should -Match ':80\s+http'
     }
+    It 'fits longer names and aligns the address column across rows' {
+        $list = Read-PingPongManConfig -Text "short 127.0.0.1`nlong-target-name-1234 127.0.0.2"
+        $ui.SetSize(120, 10, $list.Count)
+        $lines = $ui.Render($list.ToArray(), 10, $false)
+        $lines[5] | Should -Match 'long-target-name-123\s+127\.0\.0\.2'
+        $lines[4].IndexOf('127.0.0.1') | Should -Be $lines[3].IndexOf('ADDRESS')
+        $lines[5].IndexOf('127.0.0.2') | Should -Be $lines[3].IndexOf('ADDRESS')
+    }
     It 'handles reset, quit and Ctrl+C using ConsoleKey, not arrow KeyChar' {
         $ui.HandleKey([ConsoleKeyInfo]::new('r', [ConsoleKey]::R, $false, $false, $false), 4)
         $ui.Reset | Should -BeTrue

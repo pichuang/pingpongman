@@ -149,9 +149,9 @@ space- or tab-delimited fields:
 ## Probes and timing
 
 ICMP reports the echo reply RTT. Service probes report only the successful
-TCP connect time (polled at roughly 10 ms), not hostname lookup or the application
+TCP connect time, not polling delay, hostname lookup, or the application
 check. Connecting has a **2-second** limit; the default overall deadline,
-including hostname lookup, is **1 second** for ICMP and **3 seconds** otherwise.
+including hostname lookup, is **2 seconds** for ICMP and **3 seconds** otherwise.
 IP literals skip hostname lookup.
 
 HTTP checks the first response status without reading a body or following redirects.
