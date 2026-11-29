@@ -275,7 +275,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.9", "3.x"]
 
-    runs-on: ${{ matrix.os }}
+    # Python 3.9 is not available on Ubuntu 26.04 (ubuntu-latest).
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.9' && 'ubuntu-24.04' || matrix.os }}
     name: "${{ matrix.os }} / Python ${{ matrix.python-version }}"
 
     steps:
