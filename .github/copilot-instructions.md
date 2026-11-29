@@ -4,6 +4,7 @@
 
 A real-time ICMP/TCP/HTTP/HTTPS monitoring tool with an ASCII English terminal UI, built in PowerShell.
 Ported from [upa/deadman](https://github.com/upa/deadman) (Python). Single-file architecture (`pingpongman.ps1`).
+The Python edition lives in `python/`, where its tests run with `python -m unittest test_pingpongman`.
 
 ## Architecture
 

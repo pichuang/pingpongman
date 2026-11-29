@@ -10,6 +10,16 @@ external executables, compiled helpers, jobs or third-party runtime dependencies
 
 [Traditional Chinese documentation](README.zh-tw.md)
 
+## Python edition
+
+The Python edition runs on macOS and Linux without root for native probes, including TCP, HTTPS and DNS application checks and negative tests with `expect=fail`.
+
+```sh
+python3 python/pingpongman -s 50 python/pingpongman.conf
+```
+
+[English documentation](python/README.md) · [Traditional Chinese documentation](python/README.zh-TW.md)
+
 ## Quick start
 
 Download and copy **only [pingpongman.ps1](pingpongman.ps1)** to the destination machine.

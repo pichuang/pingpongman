@@ -10,6 +10,16 @@
 
 [English documentation](README.md)。本頁提供繁體中文說明；程式、終端介面與 `-Help` 仍維持 ASCII 英文。
 
+## Python 版
+
+Python 版可在 macOS／Linux 上不需 root 執行原生探測，支援 TCP／HTTPS／DNS 檢查（含應用層）與 `expect=fail` 負向測試。
+
+```sh
+python3 python/pingpongman -s 50 python/pingpongman.conf
+```
+
+[英文說明](python/README.md) · [繁體中文說明](python/README.zh-TW.md)
+
 ## 快速開始
 
 從 [GitHub 倉庫](https://github.com/pichuang/pingpongman) 取得程式；
