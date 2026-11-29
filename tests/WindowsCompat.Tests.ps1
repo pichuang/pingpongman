@@ -1,12 +1,13 @@
 BeforeAll { . "$PSScriptRoot/../pingpongman.ps1" }
 
 Describe 'Single-file startup and portability' {
-    It 'starts with only the script and uses its Setting targets (edited: <Edited>)' -TestCases @(
-        @{ Edited = $false }
-        @{ Edited = $true }
+    It 'starts with only the script and uses its Setting targets (<Mode>, edited: <Edited>)' -TestCases @(
+        @{ Edited = $false; Mode = 'default'; Concurrent = $true }
+        @{ Edited = $false; Mode = 'legacy'; Concurrent = $true }
+        @{ Edited = $true; Mode = 'sync'; Concurrent = $false }
     ) {
-        param($Edited)
-        $directory = Join-Path $TestDrive "standalone-$Edited"
+        param($Edited, $Mode, $Concurrent)
+        $directory = Join-Path $TestDrive "standalone-$Mode"
         $null = New-Item -ItemType Directory -Path $directory
         $copy = Join-Path $directory 'pingpongman.ps1'
         Copy-Item -LiteralPath "$PSScriptRoot/../pingpongman.ps1" -Destination $copy
@@ -18,18 +19,18 @@ Describe 'Single-file startup and portability' {
             $expected[0].Name = 'edited-localhost'
         }
         $expectedRows = @($expected | Where-Object { $_ -is [PingTarget] } | ForEach-Object {
-            "$($_.Name)|$($_.Address)|$($_.Protocol)|$($_.TcpPort)"
+            "$($_.Name)|$($_.Address)|$($_.Protocol)|$($_.TcpPort)|$($_.Path)|$($_.ExpectedResponse)|$($_.Expect)|$($_.Cert)|$($_.Sni)|$($_.DnsName)|$($_.DnsPrefix)"
         })
         $shell = [PowerShell]::Create()
         try {
             $null = $shell.AddScript({
-                param($Path)
+                param($Path, $Mode)
                 $encoding = [Console]::OutputEncoding.CodePage
                 function Get-TestStartup {
                     param($Targets, $Concurrent, $IntervalSeconds, $TimeoutSeconds, $RttScale, $LogDirectory, $Blink)
                     [pscustomobject]@{
                         Rows = @($Targets | Where-Object { $_.Name } | ForEach-Object {
-                            "$($_.Name)|$($_.Address)|$($_.Protocol)|$($_.TcpPort)"
+                            "$($_.Name)|$($_.Address)|$($_.Protocol)|$($_.TcpPort)|$($_.Path)|$($_.ExpectedResponse)|$($_.Expect)|$($_.Cert)|$($_.Sni)|$($_.DnsName)|$($_.DnsPrefix)"
                         })
                         Concurrent = $Concurrent; Interval = $IntervalSeconds; Timeout = $TimeoutSeconds
                         Scale = $RttScale; LogDirectory = $LogDirectory; Blink = $Blink
@@ -38,16 +39,20 @@ Describe 'Single-file startup and portability' {
                 # Alias precedence replaces only the console loop, not startup/config selection.
                 Set-Alias -Name Start-PingPongMan -Value Get-TestStartup
                 Set-Location -LiteralPath (Split-Path -Parent $Path)
-                $startup = & $Path
+                $options = @{}
+                if ($Mode -ne 'default') { $options.AsyncMode = $true }
+                if ($Mode -eq 'sync') { $options.Sync = $true }
+                $startup = & $Path @options
                 $startup | Add-Member -NotePropertyName EncodingUnchanged `
                     -NotePropertyValue ([Console]::OutputEncoding.CodePage -eq $encoding) -PassThru
-            }).AddArgument($copy)
+            }).AddArgument($copy).AddArgument($Mode)
             $result = $shell.Invoke()
             $shell.HadErrors | Should -BeFalse
             $result.Count | Should -Be 1
             ($result[0].Rows -join "`n") | Should -Be ($expectedRows -join "`n")
             $result[0].Interval | Should -Be 1
-            $result[0].Timeout | Should -Be 3
+            $result[0].Timeout | Should -BeNullOrEmpty
+            $result[0].Concurrent | Should -Be $Concurrent
             $result[0].EncodingUnchanged | Should -BeTrue
         } finally { $shell.Dispose() }
         @(Get-ChildItem -LiteralPath $directory -Force).Count | Should -Be 1
@@ -57,7 +62,7 @@ Describe 'Single-file startup and portability' {
         $path = Join-Path $TestDrive 'selected.conf'
         Set-Content -LiteralPath $path -Value 'selected 127.0.0.2'
         Mock Start-PingPongMan {}
-        & "$PSScriptRoot/../pingpongman.ps1" -ConfigFile $path
+        & "$PSScriptRoot/../pingpongman.ps1" -ConfigFile $path -Timeout 3
         Should -Invoke Start-PingPongMan -Times 1 -Exactly -ParameterFilter {
             $Targets.Count -eq 1 -and $Targets[0].Name -eq 'selected' -and $Targets[0].Address -eq '127.0.0.2' -and
             $IntervalSeconds -eq 1 -and $TimeoutSeconds -eq 3

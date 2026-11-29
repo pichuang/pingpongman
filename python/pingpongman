@@ -1,0 +1,1306 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# original software is "pingman".
+# Copyright Interop Tokyo ShowNet NOC team
+#
+# upa@haeena.net
+
+
+import re
+import os
+import sys
+import time
+import socket
+import curses
+import locale
+import datetime
+import signal
+import argparse
+import asyncio
+import ipaddress
+import logging
+import ssl
+import struct
+import threading
+from contextlib import nullcontext, suppress
+from functools import lru_cache
+from subprocess import DEVNULL, PIPE, STDOUT, getoutput
+from shutil import which
+
+
+TITLE_PROGNAME = "pingpongman"
+TITLE_VERSION = "[ver 26.11.29]"
+TITLE_VERTIC_LENGTH = 4
+
+hostname = socket.gethostname()
+
+try:
+    TITLE_HOSTINFO = "From: %s (%s)" % (hostname,
+                                        socket.gethostbyname(hostname))
+except:
+    TITLE_HOSTINFO = "From: %s" % hostname
+
+GLOBAL_STEP = 0
+
+def increment_global_step():
+    global GLOBAL_STEP
+    GLOBAL_STEP += 1
+
+def get_title_hostinfo(with_wheel = False):
+    if not with_wheel:
+        return TITLE_HOSTINFO
+    else:
+        global GLOBAL_STEP
+        return TITLE_HOSTINFO + " " + ["|", "/", "-", "\\"][GLOBAL_STEP % 4]
+
+
+
+ARROW = " > "
+PING_INTERVAL = 0.05
+PING_ALLTARGET_INTERVAL = 1
+KEY_POLL_INTERVAL = 0.025
+MAX_HOSTNAME_LENGTH = 20
+MAX_ADDRESS_LENGTH = 40
+RESULT_STR_LENGTH = 10
+
+DEFAULT_COLOR = 1
+UP_COLOR = 2
+DOWN_COLOR = 3
+
+RTT_SCALE = 10
+
+SSH_CONNECT_TIMEOUT = 3
+TCP_CONNECT_TIMEOUT = 2
+TCP_PROBE_TIMEOUT = 3
+
+OSNAME = getoutput("uname -s")
+
+
+PING_SUCCESS      = 0
+PING_FAILED       = -1
+PING_SSH_TIMEOUT  = -2
+PING_SSH_FAILED   = -3
+
+LOGDIR = ""
+BLINK_ARROW = False
+# ToDo: cleanup arguments handling
+
+
+def display_address(address, port = None, limit = MAX_ADDRESS_LENGTH, expect_fail = False):
+    head, tail = "!" if expect_fail else "", ""
+    if port is not None:
+        if ":" in address:
+            head += "["
+            tail = "]:%d" % port
+        else:
+            tail = ":%d" % port
+
+    width = max(0, limit - len(head) - len(tail))
+    if len(address) > width:
+        if width <= 2:
+            address = ".."[:width]
+        else:
+            left = (width - 1) // 2
+            right = width - 2 - left
+            address = address[:left] + ".." + (address[-right:] if right else "")
+    return head + address + tail
+
+
+def clamp_scroll(offset, total_rows, visible_rows):
+    if visible_rows <= 0:
+        return 0
+    return min(max(0, offset), max(0, total_rows - visible_rows))
+
+
+def log_pingtarget(name, sample):
+    if not LOGDIR:
+        return
+    with open(LOGDIR + "/" + name, "a") as logfile:
+        logfile.write("%s %s %s %s\n" % (datetime.datetime.now(), *sample))
+
+
+async def run_probe_command(cmd, timeout, *, stderr = DEVNULL, env = None):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    proc = await asyncio.wait_for(
+        asyncio.create_subprocess_exec(*cmd, stdout = PIPE, stderr = stderr,
+                                       env = env, start_new_session = True),
+        timeout)
+    drain = asyncio.create_task(proc.communicate())
+    try:
+        out, _ = await asyncio.wait_for(asyncio.shield(drain), deadline - loop.time())
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        # Keep draining while stopping wrappers and any children holding the pipes open.
+        for sig, grace in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.25)):
+            if not drain.done():
+                # macOS reports EPERM for a group whose leader already exited.
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, sig)
+            try:
+                await asyncio.wait_for(asyncio.shield(drain), grace)
+                break
+            except asyncio.TimeoutError:
+                continue
+        else:
+            drain.cancel()
+            # Do not write to stderr here: it would corrupt the curses screen.
+            logging.debug("Probe subprocess %d did not finish cleanup after SIGKILL", proc.pid)
+        if (isinstance(exc, asyncio.TimeoutError) and drain.done()
+                and not drain.cancelled() and drain.exception() is None):
+            # The command may print its reply just before the deadline; keep that output.
+            out, _ = drain.result()
+            if out:
+                return out.decode("utf-8", errors = "replace")
+        raise
+    return out.decode("utf-8", errors = "replace")
+
+
+def parse_tcp_options(tcp, check):
+    port = None
+    if tcp is not None:
+        match = re.fullmatch(r"dstport:0*([0-9]{1,5})", tcp)
+        if not match or not 1 <= int(match[1]) <= 65535:
+            raise RuntimeError("port= must be an integer from 1 to 65535")
+        port = int(match[1])
+
+    if check is None:
+        return port, ()
+    if port is None:
+        raise RuntimeError("via=%s requires port=" % check.partition(",")[0])
+
+    spec = tuple(check.split(",", 2 if check.startswith(("http,", "https,")) else -1))
+    kind, *args = spec
+    checks = {
+        "http": ((2,), "a HOST/PATH,CODE address"),
+        "https": ((0, 2), "a HOST or HOST/PATH,TEXT address"),
+        "dns": ((2,), "a NAME,PREFIX parameter"),
+    }
+    if kind not in checks:
+        raise RuntimeError("unknown via=%r" % kind)
+    counts, form = checks[kind]
+    if len(args) not in counts or not all(args):
+        raise RuntimeError("via=%s expects %s" % (kind, form))
+    if kind == "http" and not re.fullmatch(r"[1-5][0-9]{2}", args[1]):
+        raise RuntimeError("via=http requires a valid HTTP status code (100 to 599)")
+    if kind in ("http", "https") and args and not args[0].startswith("/"):
+        raise RuntimeError("via=%s requires a path starting with /" % kind)
+    if kind == "dns":
+        try:
+            return port, (kind, dns_question(args[0]), args[1])
+        except ValueError as exc:
+            raise RuntimeError("via=dns requires a valid query name") from exc
+    return port, spec
+
+
+@lru_cache(maxsize=2)
+def tcp_tls_context(verify):
+    if verify:
+        return ssl.create_default_context()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def dns_question(name):
+    labels = [label.encode("idna") for label in name.removesuffix(".").split(".")]
+    qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\0"
+    if len(qname) > 255 or any(not 1 <= len(label) <= 63 for label in labels):
+        raise ValueError("invalid DNS name")
+    return qname + struct.pack("!HH", 1, 1)
+
+
+def dns_matches(message, query, prefix):
+    ident, flags, questions, answers, _, _ = struct.unpack_from("!6H", message)
+    if (ident != int.from_bytes(query[:2], "big") or
+            flags & 0xfa0f != 0x8000 or questions != 1 or not answers):
+        return False
+
+    def skip_name(pos):
+        while message[pos]:
+            length = message[pos]
+            if length & 0xc0 == 0xc0:
+                pointer = ((length & 0x3f) << 8) | message[pos + 1]
+                if not 12 <= pointer < pos:
+                    raise ValueError("invalid DNS compression pointer")
+                return pos + 2
+            if length > 63:
+                raise ValueError("invalid DNS label")
+            pos += length + 1
+        return pos + 1
+
+    pos = skip_name(12) + 4
+    found = False
+    for _ in range(answers):
+        pos = skip_name(pos)
+        kind, cls, _, size = struct.unpack_from("!HHIH", message, pos)
+        pos += 10
+        if pos + size > len(message):
+            return False
+        if (kind, cls) == (1, 1):
+            if size != 4 or (prefix != "*" and
+                             not socket.inet_ntoa(message[pos:pos + 4]).startswith(prefix)):
+                return False
+            found = True
+        pos += size
+    return found
+
+
+async def check_dns(reader, writer, question, prefix):
+    query = os.urandom(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + question
+    writer.write(struct.pack("!H", len(query)) + query)
+    await writer.drain()
+
+    loop = asyncio.get_running_loop()
+    family = writer.get_extra_info("socket").family
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.setblocking(False)
+        await loop.sock_connect(sock, writer.get_extra_info("peername"))
+        await loop.sock_sendall(sock, query)
+        udp = await loop.sock_recv(sock, 65535)
+
+    size, = struct.unpack("!H", await reader.readexactly(2))
+    tcp = await reader.readexactly(size)
+    return dns_matches(udp, query, prefix) and dns_matches(tcp, query, prefix)
+
+
+async def http_body(reader, headers):
+    chunked = headers.get(b"transfer-encoding", b"").lower().endswith(b"chunked")
+    remaining = int(headers.get(b"content-length", b"-1"))
+    if chunked:
+        while True:
+            size = int((await reader.readline()).split(b";", 1)[0], 16)
+            if size <= 0:
+                return
+            while size:
+                chunk = await reader.readexactly(min(size, 4096))
+                size -= len(chunk)
+                yield chunk
+            if await reader.readexactly(2) != b"\r\n":
+                raise ValueError("invalid HTTP chunk")
+    else:
+        while remaining != 0:
+            if remaining < 0:
+                chunk = await reader.read(4096)
+                if not chunk:
+                    return
+            else:
+                chunk = await reader.readexactly(min(remaining, 4096))
+                remaining -= len(chunk)
+            yield chunk
+
+
+async def check_http(reader, writer, host, port, kind, path, expected):
+    if ":" in host:
+        host = "[%s]" % host
+    writer.write(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n" %
+                  (path, host, port)).encode("utf-8"))
+    await writer.drain()
+    status = re.match(rb"HTTP/1\.[01] ([0-9]{3})[ \r\n]", await reader.readline())
+    if not status:
+        return False
+    if kind == "http":
+        return int(status[1]) == int(expected)
+    if status[1] != b"200":
+        return False
+
+    headers = {}
+    while True:
+        line = await reader.readline()
+        if line == b"\r\n":
+            break
+        if not line:
+            return False
+        key, value = line.split(b":", 1)
+        headers[key.lower()] = value.strip()
+
+    needle = expected.encode("utf-8")
+    tail = b""
+    async for chunk in http_body(reader, headers):
+        data = tail + chunk
+        if needle in data:
+            return True
+        tail = data[-(len(needle) - 1):] if len(needle) > 1 else b""
+    return False
+
+
+class PingResult:
+
+    def __init__(self, success = False, errcode = PING_FAILED,
+                 rtt = 0.0, ttl = 0):
+        self.success = success
+        self.errcode = errcode
+        self.rtt = rtt
+        self.ttl = ttl
+        return
+
+
+class PingTarget:
+
+    def __init__(self, name, address, osname, relay = None, source = None,
+                 tcp = None, check = None, expect = "ok", cert = None, sni = None):
+
+        self.name = name
+        self.addr = address
+        self.relay = relay
+        self.source = source
+        self.tcp = tcp
+        self.check = check
+        self.expect = expect
+        self.cert = cert
+        self.sni = sni
+        self.state = False
+        self.loss = 0
+        self.lossrate = 0.0
+        self.rtt = 0 # current RTT
+        self.tot = 0 # total of all RTT
+        self.avg = 0 # average of all RTT
+        self.snt = 0 # number of sent ping
+        self.ttl = 0 # last ttl
+        self.result = []
+        self.ping = Ping(self.addr, osname, relay = relay, source = source,
+                         tcp = tcp, check = check, expect = expect, cert = cert, sni = sni)
+
+        return
+
+    def __str__(self):
+        s = [self.name, self.addr]
+        if self.relay:
+            s.append(str(self.relay))
+        if self.source:
+            s.append(self.source)
+        if self.tcp is not None:
+            s.append("tcp=%s" % self.tcp)
+        if self.check is not None:
+            s.append("check=%s" % self.check)
+        if self.cert is not None:
+            s.append("cert=%s" % self.cert)
+        if self.sni is not None:
+            s.append("sni=%s" % self.sni)
+        if self.expect == "fail":
+            s.append("expect=fail")
+        return ':'.join(s)
+
+    def __eq__(self, other):
+        if not isinstance(other, PingTarget):
+            return NotImplemented
+        return (self.name, self.addr, self.relay, self.source, self.tcp, self.check,
+                self.expect, self.cert, self.sni) == (
+            other.name, other.addr, other.relay, other.source, other.tcp, other.check,
+            other.expect, other.cert, other.sni)
+
+    def send(self):
+        asyncio.run(self.async_send())
+
+    async def async_send(self, lock = None):
+        res = await self.ping.async_send()
+        return self.record_ping_result(res, lock)
+
+    def record_ping_result(self, res, lock = None):
+        with lock if lock is not None else nullcontext():
+            self.snt += 1
+            self.consume_ping_result(res)
+            return self.rtt, self.avg, self.snt
+
+    def consume_ping_result(self, res):
+        if self.expect == "fail":
+            success = not res.success
+            res = PingResult(success = success, errcode = PING_SUCCESS if success else PING_FAILED)
+
+        if res.success:
+            # Ping Success
+            self.state = True
+            self.rtt = res.rtt
+            self.tot += res.rtt
+            self.ttl = res.ttl
+        else:
+            # Ping Failed
+            self.loss += 1
+            self.state = False
+
+        successes = self.snt - self.loss
+        self.avg = self.tot / successes if successes else 0
+        self.lossrate = float(self.loss) / float(self.snt) * 100.0
+        self.result.insert(0, self.get_result_char(res))
+
+        while len(self.result) > RESULT_STR_LENGTH:
+            self.result.pop()
+
+        return
+
+    def get_result_char(self, res):
+
+        if res.errcode == PING_SSH_TIMEOUT:
+            # ssh timeout
+            return "t"
+
+        if res.errcode == PING_SSH_FAILED:
+            # ssh failed
+            return "s"
+
+        if res.errcode == PING_FAILED:
+            # ping timeout
+            return "X"
+
+        if self.expect == "fail":
+            return "-"
+
+        if res.rtt < RTT_SCALE * 1: return "▁"
+        if res.rtt < RTT_SCALE * 2: return "▂"
+        if res.rtt < RTT_SCALE * 3: return "▃"
+        if res.rtt < RTT_SCALE * 4: return "▄"
+        if res.rtt < RTT_SCALE * 5: return "▅"
+        if res.rtt < RTT_SCALE * 6: return "▆"
+        if res.rtt < RTT_SCALE * 7: return "▇"
+
+        return "█"
+
+
+    def refresh(self):
+        self.state = None
+        self.lossrate = 0.0
+        self.loss = 0
+        self.rtt = 0
+        self.tot = 0
+        self.avg = 0
+        self.snt = 0
+        self.ttl = 0
+        self.result = []
+
+        return
+
+class Separator:
+    pass
+
+SEPARATOR = Separator()
+
+class Ping:
+
+    def __init__(self, addr, osname, timeout = 1.0,
+                 relay = None, source = None, tcp = None, check = None, expect = "ok",
+                 cert = None, sni = None):
+
+        self.addr = addr
+        self.osname = osname
+        self.relay = relay
+        self.source = source
+        self.timeout = timeout
+        self.tcp = tcp
+        self.check = check
+        self.expect = expect
+        self.sni = sni
+        self.tcp_port, self.check_spec = parse_tcp_options(tcp, check)
+
+        if self.tcp_port is not None:
+            kind = self.check_spec[0] if self.check_spec else None
+            self.tls_context = tcp_tls_context(cert == "verify") if kind == "https" else None
+        elif self.expect != "fail":
+            self.ipversion = whichipversion(self.addr)
+            if not self.ipversion:
+                raise RuntimeError("invalid IP address '%s'" % self.addr)
+
+            self.pingcmd = pingcmd(osname, self.ipversion)
+
+        return
+
+
+    async def async_send(self):
+        if self.tcp_port is not None:
+            return await self.sendTcp()
+
+        if self.expect == "fail":
+            # Resolve during the probe so a lookup failure counts as a result.
+            try:
+                ipversion = await asyncio.wait_for(
+                    asyncio.to_thread(whichipversion, self.addr), self.timeout)
+            except asyncio.TimeoutError:
+                return PingResult()
+            if not ipversion:
+                return PingResult()
+            ping_command = pingcmd(self.osname, ipversion)
+        else:
+            ping_command = self.pingcmd
+
+        # Build 'ping' command arguments
+        cmd = []
+
+        # Relay configuration
+        if self.relay and "via" in self.relay:
+            if self.relay["via"] == "snmp":
+                ## SNMP
+                return await self.sendSnmpPing()
+
+            if self.relay["via"] == "netns":
+                ## ping via Network Namespace
+                cmd += ["ip", "netns", "exec", self.relay["relay"]]
+
+            if self.relay["via"] == "vrf":
+                ## ping via VRF
+                cmd += ["ip", "vrf", "exec", self.relay["relay"]]
+
+            if self.relay["via"] == "routeros_api":
+                ## ping via RouterOS REST API
+                return await self.sendRouterOSPing()
+
+        elif self.relay:
+            ## SSH
+            cmd += ["ssh", "-o",
+                    "ConnectTimeout={}".format(SSH_CONNECT_TIMEOUT),
+                    "-o", "StrictHostKeyChecking=no"]
+
+            if "key" in self.relay:
+                cmd += ["-i", self.relay["key"]]
+
+            if "user" in self.relay:
+                cmd += ["-l", self.relay["user"]]
+
+            if "relay" not in self.relay:
+                raise RuntimeError("'relay' is not specified for %s" %
+                                   self.addr)
+
+            cmd += [self.relay["relay"]]
+
+        cmd += ping_command
+
+        # specifying source interface
+        if self.source:
+            if self.osname == "Linux":
+                cmd += ["-I", self.source]
+            elif self.osname == "Darwin":
+                cmd += ["-S", self.source]
+            else:
+                raise RuntimeError("'source' not supported on %s" %
+                                   self.osname)
+
+        cmd += [self.addr]
+
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        try:
+            result = await run_probe_command(cmd, self.timeout, env = env)
+        except (OSError, asyncio.TimeoutError):
+            return PingResult()
+
+        rttm = re.search(r'time=(\d+\.\d+)', result)
+        if not rttm:
+            rttm = re.search(r'time=(\d+)', result)
+
+        ttlm = re.search(r'ttl=(\d+)', result)
+        if not ttlm:
+            ttlm = re.search(r'hlim=(\d+)', result)
+
+        res = PingResult()
+
+        if rttm:
+            res.success = True
+            res.errcode = PING_SUCCESS
+            res.rtt = float(rttm.group(1))
+            if ttlm:
+                res.ttl = int(ttlm.group(1))
+            else:
+                res.ttl = -1
+
+        if not rttm:
+            res.sucess = False
+            if "ping" in result:
+                res.errcode = PING_FAILED
+            if "No route to host" in result:
+                res.errcode = PING_FAILED
+            if "Operation timed out" in result:
+                res.errcode = PING_SSH_TIMEOUT
+            if not "PING" in result:
+                res.errcode = PING_SSH_FAILED
+
+            res.errcode = PING_FAILED
+
+        return res
+
+    async def sendTcp(self):
+        try:
+            rtt = await asyncio.wait_for(self.probe_tcp(), TCP_PROBE_TIMEOUT)
+        except (OSError, EOFError, ValueError, IndexError, struct.error,
+                asyncio.TimeoutError):
+            return PingResult()
+        if rtt is None:
+            return PingResult()
+        return PingResult(success = True, errcode = PING_SUCCESS, rtt = rtt, ttl = -1)
+
+    async def probe_tcp(self):
+        loop = asyncio.get_running_loop()
+        try:
+            ip = ipaddress.ip_address(self.addr)
+        except ValueError:
+            addresses = await loop.getaddrinfo(self.addr, self.tcp_port, type = socket.SOCK_STREAM)
+        else:
+            if ip.version == 4:
+                family, addr = socket.AF_INET, (str(ip), self.tcp_port)
+            else:
+                host, _, scope = str(ip).partition("%")
+                scope_id = 0
+                if scope:
+                    scope_id = int(scope) if scope.isdecimal() else socket.if_nametoindex(scope)
+                family, addr = socket.AF_INET6, (host, self.tcp_port, 0, scope_id)
+            addresses = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", addr)]
+        deadline = loop.time() + TCP_CONNECT_TIMEOUT
+        for family, socktype, proto, _, addr in addresses:
+            try:
+                sock = socket.socket(family, socktype, proto)
+            except OSError:
+                continue
+            writer = None
+            try:
+                sock.setblocking(False)
+                start = loop.time()
+                try:
+                    await asyncio.wait_for(loop.sock_connect(sock, addr), deadline - start)
+                except asyncio.TimeoutError:
+                    return None
+                except OSError:
+                    continue
+                rtt = (loop.time() - start) * 1000
+                if not self.check_spec:
+                    return rtt
+
+                kind, *args = self.check_spec
+                tls = {}
+                if self.tls_context is not None:
+                    tls = {"ssl": self.tls_context, "server_hostname": self.sni or self.addr}
+                reader, writer = await asyncio.open_connection(sock = sock, **tls)
+
+                if kind == "https" and not args:
+                    return rtt
+                if kind == "dns":
+                    passed = await check_dns(reader, writer, *args)
+                else:
+                    passed = await check_http(reader, writer, self.addr, self.tcp_port,
+                                              kind, *args)
+                return rtt if passed else None
+            finally:
+                if writer is not None:
+                    # The probe is done; do not wait for a peer's TLS shutdown.
+                    writer.transport.abort()
+                    with suppress(OSError):
+                        await writer.wait_closed()
+                else:
+                    sock.close()
+        return None
+
+    async def sendSnmpPing(self):
+        if "community" not in self.relay:
+            raise RuntimeError("'community' is not specified for %s" %
+                               self.addr)
+        if "relay" not in self.relay:
+            raise RuntimeError("'relay' is not specified for %s" % self.addr)
+
+        cmd = ["snmpping", "-Cc1", "-v", "2c", "-c", self.relay["community"],
+               self.relay["relay"], self.addr]
+        try:
+            result = await run_probe_command(cmd, self.timeout, stderr = STDOUT)
+        except (OSError, asyncio.TimeoutError):
+            return PingResult()
+
+        rttm = re.search(r'rtt min/avg/max/stddev = (\d+)', result)
+
+        res = PingResult()
+
+        if rttm:
+            res.success = True
+            res.errcode = PING_SUCCESS
+            res.rtt = float(rttm.group(1))
+            res.ttl = -1
+
+        if not rttm:
+            res.sucess = False
+            res.errcode = PING_FAILED
+
+        return res
+
+    async def sendRouterOSPing(self):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(self._routeros_ping), self.timeout)
+        except asyncio.TimeoutError:
+            return PingResult()
+        except Exception as exc:
+            logging.warning("RouterOS probe for %s failed (%s)", self.addr, type(exc).__name__)
+            return PingResult()
+
+    def _routeros_ping(self):
+        res = PingResult()
+
+        try:
+            import requests
+            import urllib3
+            urllib3.disable_warnings(category=urllib3.exceptions.InsecureRequestWarning)
+        except ModuleNotFoundError:
+            res.success = False
+            res.errcode = PING_FAILED
+
+            return res
+
+        if "username" not in self.relay or "password" not in self.relay:
+            raise RuntimeError("'username' and 'password' is required for %s" %
+                               self.addr)
+
+        username = self.relay["username"]
+        password = self.relay["password"]
+        if "relay" not in self.relay:
+            raise RuntimeError("'relay' is not specified for %s" % self.addr)
+
+        if "method" in self.relay:
+            method = self.relay["method"]
+        else:
+            method = "https"
+
+        if "verify" in self.relay:
+            verify = self.relay["verify"].lower() == "true"
+        else:
+            verify = True
+
+        url = "%s://%s/rest/ping" % (method, self.relay["relay"])
+        payload = {
+                "address": self.addr,
+                "count": 1
+        }
+
+        resp = requests.post(url, auth=(username, password), json=payload, verify=verify,
+                             timeout=(self.timeout, self.timeout))
+        resp.raise_for_status()
+        ping_details = resp.json()
+
+        if int(ping_details[0]["packet-loss"]) > 0:
+            res.success = False
+            res.errcode = PING_FAILED
+
+            return res
+
+        pt = re.search(r"((\d+)ms)?(\d+)us", ping_details[0]["min-rtt"])
+
+        res.success = True
+        res.errcode = PING_SUCCESS
+
+        if pt:
+            if pt.group(2):
+                ms = float(pt.group(2))
+            else:
+                ms = 0.0
+
+            if pt.group(3):
+                us = float(pt.group(3))
+            else:
+                us = 0.0
+
+            res.rtt = float(ms + us / 1000.0)
+            res.ttl = int(ping_details[0]["ttl"])
+        else:
+            res.rtt = 0
+            res.ttl = -1
+
+        return res
+
+
+class CursesCtrl():
+
+    def __init__(self, stdscr):
+        self.stdscr = stdscr
+        self.offset = 0
+
+    def update_info(self, targets):
+        self.y, self.x = self.stdscr.getmaxyx()
+        self.total_rows = len(targets)
+        self.visible_rows = max(0, self.y - TITLE_VERTIC_LENGTH - 1)
+        self.offset = clamp_scroll(self.offset, self.total_rows, self.visible_rows)
+
+        hlen = len("HOSTNAME")
+        alen = len("ADDRESS")
+        marked_alen = alen
+        for target in targets:
+            if target is not SEPARATOR:
+                hlen = max(hlen, len(target.name))
+                address_len = len(display_address(target.addr, target.ping.tcp_port))
+                alen = max(alen, address_len)
+                if target.expect == "fail":
+                    marked_alen = max(marked_alen, min(MAX_ADDRESS_LENGTH, address_len + 1))
+        hlen = min(hlen, MAX_HOSTNAME_LENGTH)
+        values_width = len(" LOSS  RTT  AVG  SNT  ")
+        # Leave room for values and history without overwriting the address.
+        min_history = 10
+        available = self.x - len(ARROW) - values_width - min_history - 3
+        hlen = min(hlen, max(len("HOSTNAME"), available - alen))
+        alen = min(max(alen, marked_alen), max(len("[0]:65535"), available - hlen))
+        self.start_hostname = len(ARROW)
+        self.length_hostname = hlen
+        self.start_address = self.start_hostname + self.length_hostname + 1
+        self.length_address = alen
+        self.ref_start = self.start_address + self.length_address + 1
+        self.res_start = self.ref_start + values_width
+
+        global RESULT_STR_LENGTH
+        RESULT_STR_LENGTH = max(min_history, self.x - self.res_start - 1)
+
+    def resize(self, targets):
+        size = os.get_terminal_size()
+        if size.lines and size.columns and (size.lines, size.columns) != self.stdscr.getmaxyx():
+            curses.resizeterm(size.lines, size.columns)
+        self.update_info(targets)
+
+    def scroll(self, key):
+        delta = {curses.KEY_UP: -1, ord('k'): -1,
+                 curses.KEY_DOWN: 1, ord('j'): 1,
+                 curses.KEY_PPAGE: -self.visible_rows, curses.KEY_NPAGE: self.visible_rows}
+        if key == curses.KEY_HOME:
+            offset = 0
+        elif key == curses.KEY_END:
+            offset = self.total_rows
+        elif key in delta:
+            offset = self.offset + delta[key]
+        else:
+            return False
+        offset = clamp_scroll(offset, self.total_rows, self.visible_rows)
+        if offset == self.offset:
+            return False
+        self.offset = offset
+        return True
+
+    def waddstr(self, y, x, text, attr = 0):
+        if 0 <= y < self.y and 0 <= x < self.x - 1:
+            with suppress(curses.error):
+                self.stdscr.addnstr(y, x, text, self.x - x - 1, attr)
+
+
+    def print_title(self, with_wheel = False):
+
+        # Print Program name on center of top line
+        spacelen = int((self.x - len(TITLE_PROGNAME)) / 2)
+        self.waddstr(0, spacelen, TITLE_PROGNAME, curses.A_BOLD)
+
+        # Print hostname and version number
+        hostinfo = get_title_hostinfo(with_wheel = with_wheel)
+        self.waddstr(1, self.start_hostname, hostinfo, curses.A_BOLD)
+
+        spacelen = self.x - (len(ARROW) + len(TITLE_VERSION))
+        self.waddstr(1, spacelen, TITLE_VERSION, curses.A_BOLD)
+        keys = "RTT Scale %dms. Keys: (r)efresh" % RTT_SCALE
+        if 0 < self.visible_rows < self.total_rows:
+            keys += ", Up/Down scroll  [%d-%d/%d]" % (
+                self.offset + 1, self.offset + self.visible_rows, self.total_rows)
+        self.waddstr(2, len(ARROW), keys)
+
+    def print_reference(self):
+        hostname_str = "HOSTNAME"
+        address_str = "ADDRESS"
+        values_str = " LOSS  RTT  AVG  SNT  RESULT"
+
+        # Print reference hostname and address
+        self.waddstr(TITLE_VERTIC_LENGTH, len(ARROW),
+                     hostname_str, curses.A_BOLD)
+        self.waddstr(TITLE_VERTIC_LENGTH, self.start_address,
+                     address_str, curses.A_BOLD)
+
+        # Print references of values
+        self.waddstr(TITLE_VERTIC_LENGTH, self.ref_start,
+                     values_str, curses.A_BOLD)
+
+    def print_pingtarget(self, target, linenum, arrow):
+        if target.state:
+            line_color = curses.color_pair(DEFAULT_COLOR)
+        else:
+            line_color = curses.A_BOLD
+
+        # Print values
+        values_str = " %3d%% %4d %4d %4d  " % (int(target.lossrate),
+                                               target.rtt,
+                                               target.avg,
+                                               target.snt)
+
+        if arrow:
+            self.waddstr(linenum, 0, ARROW)
+        self.waddstr(linenum, self.start_hostname,
+                     target.name[0:self.length_hostname], line_color)
+        self.waddstr(linenum, self.start_address,
+                     display_address(target.addr, target.ping.tcp_port, self.length_address,
+                                     expect_fail = target.expect == "fail"), line_color)
+        self.waddstr(linenum, self.ref_start, values_str, line_color)
+
+        for n, result in enumerate(target.result[:max(0, self.x - self.res_start - 1)]):
+            if result not in ("X", "t", "s"):
+                color = curses.color_pair(UP_COLOR)
+            else:
+                color = curses.color_pair(DOWN_COLOR)
+            self.waddstr(linenum, self.res_start + n, result, color)
+
+    def draw(self, targets, active, blink, with_wheel, message):
+        self.stdscr.erase()
+        self.print_title(with_wheel)
+        self.waddstr(3, self.start_hostname, message)
+        self.print_reference()
+        rows = targets[self.offset:self.offset + self.visible_rows]
+        for linenum, target in enumerate(rows, TITLE_VERTIC_LENGTH + 1):
+            if target is SEPARATOR:
+                self.waddstr(linenum, self.start_hostname, "-" * (self.x - len(ARROW) - 1))
+            else:
+                self.print_pingtarget(target, linenum, blink or target is active)
+        self.stdscr.move(0, 0)
+        self.stdscr.refresh()
+
+
+class PingPongMan:
+
+    def __init__(self, stdscr, configfile):
+
+        self.curs = CursesCtrl(stdscr)
+        self.configfile = configfile.name
+        self.targets = []
+        self.screen_lock = threading.RLock()
+        self.stop_keys = threading.Event()
+        self.resize_requested = False
+        self.reload_requested = False
+        self.reload_error = ""
+        self.active = None
+        self.blink = False
+        self.with_wheel = False
+
+        self.addtargets(configfile)
+
+        signal.signal(signal.SIGWINCH, self.refresh_window)
+        signal.signal(signal.SIGHUP, self.updatetargets)
+        signal.siginterrupt(signal.SIGHUP, False)
+
+    def addtargets(self, configfile):
+        newtargets = []
+        with configfile:
+            targetlist = self.gettargetlist(configfile)
+
+        for name, addr, relay, source, tcp, check, expect, cert, sni in targetlist:
+            if re.fullmatch(r"-+", name):
+                newtargets.append(SEPARATOR)
+            else:
+                newtargets.append(PingTarget(name, addr, relay.get("os", OSNAME),
+                                             relay = relay, source = source,
+                                             tcp = tcp, check = check, expect = expect,
+                                             cert = cert, sni = sni))
+
+        with self.screen_lock:
+            oldtargets = self.targets
+            self.targets = [oldtargets[oldtargets.index(pt)] if pt in oldtargets else pt
+                            for pt in newtargets]
+            self.reload_error = ""
+            self.curs.update_info(self.targets)
+            self.redraw()
+
+    def redraw(self):
+        with self.screen_lock:
+            self.curs.draw(self.targets, self.active, self.blink, self.with_wheel,
+                           self.reload_error)
+
+    def key_thread(self):
+        while not self.stop_keys.is_set():
+            if self.reload_requested:
+                self.reload_requested = False
+                try:
+                    self.addtargets(open(self.configfile))
+                except (OSError, RuntimeError, UnicodeError) as exc:
+                    with self.screen_lock:
+                        self.reload_error = "Reload failed: %s" % exc
+                        self.redraw()
+
+            with self.screen_lock:
+                ch = self.curs.stdscr.getch()  # nodelay is set before the thread starts.
+                if self.resize_requested or ch == curses.KEY_RESIZE:
+                    self.resize_requested = False
+                    self.curs.resize(self.targets)
+                    self.redraw()
+                if ch == ord('r'):
+                    for target in self.targets:
+                        if target is not SEPARATOR:
+                            target.refresh()
+                    self.redraw()
+                elif self.curs.scroll(ch):
+                    self.redraw()
+
+            self.stop_keys.wait(KEY_POLL_INTERVAL)
+
+    def run(self, async_mode):
+        keys = threading.Thread(target = self.key_thread)
+        keys.start()
+        try:
+            asyncio.run(self.async_main() if async_mode else self.main())
+        finally:
+            self.stop_keys.set()
+            keys.join()
+
+    async def probe_target(self, target):
+        try:
+            return await target.async_send(self.screen_lock)
+        except Exception as exc:
+            logging.warning("Probe for %s failed (%s)", target.name, type(exc).__name__)
+            return target.record_ping_result(PingResult(), self.screen_lock)
+
+    async def main(self):
+        while True:
+            with self.screen_lock:
+                targets = self.targets
+            for target in targets:
+                if target is SEPARATOR:
+                    continue
+                with self.screen_lock:
+                    if targets is not self.targets:
+                        break
+                    self.active = target
+                    self.redraw()
+                sample = await self.probe_target(target)
+                log_pingtarget(target.name, sample)
+                self.redraw()
+                await asyncio.sleep(PING_INTERVAL)
+            with self.screen_lock:
+                self.active = None
+                self.redraw()
+            await asyncio.sleep(PING_ALLTARGET_INTERVAL)
+
+    async def async_ping_targets(self):
+        with self.screen_lock:
+            targets = [target for target in self.targets if target is not SEPARATOR]
+        samples = await asyncio.gather(*(self.probe_target(target) for target in targets))
+        for target, sample in zip(targets, samples):
+            log_pingtarget(target.name, sample)
+
+    async def async_main(self):
+        while True:
+            with self.screen_lock:
+                self.with_wheel = True
+                self.blink = BLINK_ARROW
+                increment_global_step()
+                self.redraw()
+
+            start = time.monotonic()
+            await self.async_ping_targets()
+            await asyncio.sleep(max(0, 1 - (time.monotonic() - start)))
+
+            with self.screen_lock:
+                self.blink = False
+                increment_global_step()
+                self.redraw()
+            await asyncio.sleep(PING_ALLTARGET_INTERVAL)
+
+    def refresh_window(self, signum, frame):
+        self.resize_requested = True
+
+    def updatetargets(self, signum, frame):
+        self.reload_requested = True
+
+    @staticmethod
+    def gettargetlist(configfile):
+
+        targetlist = []
+
+        for lineno, line in enumerate(configfile, 1):
+
+            line = re.sub(r'\t', ' ', line)
+            line = re.sub(r'\s+', ' ', line)
+            line = re.sub(r'^#.*', '', line)
+            line = re.sub(r';\s*#', '', line)
+            line = line.strip()
+
+            if line == "":
+                continue
+
+            ss = line.split(' ')
+            name = ss.pop(0)
+            addr = ss.pop(0) if ss else None
+            source = None
+            tcp = None
+            check = None
+            port = None
+            param = None
+            expect = "ok"
+            cert = None
+            sni = None
+            relay = {}
+            try:
+                for s in ss:
+                    key, equals, value = s.partition("=")
+                    if not equals:
+                        if param is not None:
+                            raise RuntimeError("expected at most one parameter")
+                        param = s
+                    elif key in ("os", "relay", "via", "community",
+                                 "netns", "user", "key", "method",
+                                 "username", "password", "verify"):
+                        relay[key] = value
+                    elif key == "source":
+                        source = value
+                    elif key in ("tcp", "check"):
+                        example = ("via=tcp port=179" if key == "tcp" else
+                                   "via=https port=443 cert=verify")
+                        raise RuntimeError(
+                            "%s= is no longer supported; use via=TYPE port=N (e.g. %s)"
+                            % (key, example))
+                    elif key == "port":
+                        port = value
+                    elif key == "expect":
+                        if value not in ("ok", "fail"):
+                            raise RuntimeError("invalid expect value %r; use ok or fail" % value)
+                        expect = value
+                    elif key == "cert":
+                        if value not in ("verify", "skip"):
+                            raise RuntimeError("invalid cert value %r; use verify or skip" % value)
+                        cert = value
+
+                via = relay.get("via")
+                if via in ("tls", "tls-insecure"):
+                    replacement = "via=https port=N" + (" cert=verify" if via == "tls" else "")
+                    raise RuntimeError("via=%s is no longer supported; use %s" % (via, replacement))
+                if cert is not None and via != "https":
+                    raise RuntimeError("cert= requires via=https")
+                if via in ("tcp", "http", "https", "dns"):
+                    if "relay" in relay:
+                        raise RuntimeError("via=%s cannot be used with relay=" % via)
+                    if port is None:
+                        raise RuntimeError("via=%s requires port=" % via)
+                    del relay["via"]
+                    tcp = "dstport:%s" % port
+                else:
+                    if via is not None:
+                        if via not in ("snmp", "netns", "vrf", "routeros_api"):
+                            raise RuntimeError("unknown via=%r" % via)
+                        if "relay" not in relay:
+                            raise RuntimeError("via=%s requires relay=" % via)
+                    if port is not None:
+                        raise RuntimeError("port= requires a native TCP via= type (e.g. via=tcp)")
+
+                if via == "https":
+                    if param is not None and "," in param:
+                        raise RuntimeError("via=https expects at most one SNI name without commas")
+                    sni = param
+                    cert = cert or "skip"
+                elif param is not None and via != "dns":
+                    kind = "via=%s" % via if via is not None else "ICMP"
+                    raise RuntimeError("%s does not accept a parameter" % kind)
+                if via == "http" or (via == "https" and "/" in addr):
+                    addr, slash, path_and_result = addr.partition("/")
+                    path, comma, result = path_and_result.partition(",")
+                    if not addr or not slash or not comma or not result:
+                        suffix = "CODE" if via == "http" else "TEXT"
+                        raise RuntimeError("via=%s requires a HOST/PATH,%s address" % (via, suffix))
+                    check = "%s,/%s,%s" % (via, path, result)
+                elif addr and "/" in addr:
+                    raise RuntimeError("paths are only allowed with via=http or via=https")
+                elif via == "https":
+                    check = via
+                elif via == "dns":
+                    check = "%s,%s" % (via, param) if param is not None else via
+
+                if tcp is not None and addr.startswith("[") and addr.endswith("]"):
+                    addr = addr[1:-1]
+                    if not addr:
+                        raise RuntimeError("via=%s requires a host address" % via)
+                tcp_port, _ = parse_tcp_options(tcp, check)
+            except RuntimeError as exc:
+                raise RuntimeError("line %d (%s): %s" % (lineno, name, exc)) from exc
+            if tcp_port is not None:
+                tcp = "dstport:%d" % tcp_port
+            targetlist.append([name, addr, relay, source, tcp, check, expect, cert, sni])
+
+        return targetlist
+
+
+
+# mics
+def whichipversion(addr):
+
+    try:
+        # use the first addrinfo if addr is domain name
+        (family, _, _, _, saddr) = socket.getaddrinfo(addr, None)[0]
+    except:
+        return False
+
+    if family == socket.AF_INET:
+        return 4
+    elif family == socket.AF_INET6:
+        return 6
+
+    return False
+
+
+def pingcmd(osname, ipv):
+
+    """
+    XXX: add new osname (uname -s) to support new OS.
+
+    Timeout is controlled by asyncio.wait_for.
+    As a result, there is no difference :0 I need cleanup.
+    """
+    if (osname == "Linux" or
+        osname == "Darwin" or
+        osname == "FreeBSD"):
+        if ipv == 4: return ["ping", "-c", "1"]
+        if ipv == 6:
+            if which('ping6'): return ["ping6", "-c", "1"]
+            else: return ["ping", "-c", "1"]
+
+    return None
+
+
+
+def main(stdscr, configfile, async_mode):
+
+    stdscr.keypad(True)
+    stdscr.nodelay(True)
+    curses.set_escdelay(int(KEY_POLL_INTERVAL * 1000))
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(DEFAULT_COLOR, -1, -1)
+    curses.init_pair(UP_COLOR, curses.COLOR_GREEN, -1)
+    curses.init_pair(DOWN_COLOR, curses.COLOR_RED, -1)
+
+    """
+    XXX: parse and validating config file shoud be done before curses.wrapper.
+    """
+
+    monitor = PingPongMan(stdscr, configfile)
+    monitor.run(async_mode)
+
+    return
+
+
+def parse_args(argv = None):
+    parser = argparse.ArgumentParser(
+        prog = TITLE_PROGNAME,
+        description = "pingpongman monitors hosts and services using ICMP, TCP, HTTP, HTTPS, and DNS.")
+    parser.add_argument("-s", "--scale", type = int, default = 10,
+                        help = "scale of ping RTT bar gap, default 10 (ms)")
+    parser.add_argument("-a", "--async-mode", action = "store_true", dest = "legacy_async_mode",
+                        help = "accepted for compatibility; asynchronous mode is the default")
+    parser.add_argument("--sync", action = "store_false", dest = "async_mode",
+                        help = "probe targets one at a time instead of concurrently")
+    parser.add_argument("-b", "--blink-arrow", action = "store_true",
+                        help = "blink arrow in async mode")
+    parser.add_argument("-l", "--logging", default = None, dest = "logdir",
+                        help = "directory for log files")
+    parser.add_argument("configfile", help = "config file for pingpongman")
+    args = parser.parse_args(argv)
+    try:
+        args.configfile = sys.stdin if args.configfile == "-" else open(args.configfile)
+    except OSError as exc:
+        parser.error(str(exc))
+    return args
+
+
+if __name__ == '__main__':
+
+    if not pingcmd(OSNAME, 4):
+        print("%s is not supported" % OSNAME)
+        sys.exit(0)
+
+    args = parse_args()
+    RTT_SCALE = args.scale
+    BLINK_ARROW = args.blink_arrow
+    LOGDIR = args.logdir
+    if LOGDIR:
+        os.makedirs(LOGDIR, exist_ok = True)
+
+    try:
+        curses.wrapper(main, args.configfile, args.async_mode)
+
+    except KeyboardInterrupt:
+        sys.exit(0)

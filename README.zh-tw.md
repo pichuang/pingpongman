@@ -3,12 +3,23 @@
 [![CI](https://github.com/pichuang/pingpongman/actions/workflows/ci.yml/badge.svg)](https://github.com/pichuang/pingpongman/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/pichuang/pingpongman/badge)](https://scorecard.dev/viewer/?uri=github.com/pichuang/pingpongman)
 
-以**單一 PowerShell 檔案**即時監控 ICMP、TCP、HTTP 與 HTTPS。
+以**單一 PowerShell 檔案**即時監控 ICMP、TCP、HTTP、HTTPS 與 DNS。
 本專案由 [upa/deadman](https://github.com/upa/deadman) 的 Python 版本移植，
 採 MIT 授權。執行時只使用 PowerShell 內建指令與系統 .NET API，
 不需要額外模組、外部執行檔、編譯輔助程式、背景工作或第三方執行階段相依套件。
 
 [English documentation](README.md)。本頁提供繁體中文說明；程式、終端介面與 `-Help` 仍維持 ASCII 英文。
+
+## Python 版
+
+Python 版可在 macOS／Linux 執行。兩版採用相同的原生探測設定格式，均支援 `expect=fail`；
+中繼探測（relay）僅 Python 版支援。
+
+```sh
+python3 python/pingpongman -s 50 python/pingpongman.conf
+```
+
+[英文說明](python/README.md) · [繁體中文說明](python/README.zh-TW.md)
 
 ## 快速開始
 
@@ -22,7 +33,7 @@
 
 ```powershell
 .\pingpongman.ps1
-.\pingpongman.ps1 -AsyncMode
+.\pingpongman.ps1 -Sync
 .\pingpongman.ps1 -Interval 1 -Timeout 3 -Scale 20 -LogDir .\logs
 .\pingpongman.ps1 -Help
 ```
@@ -53,8 +64,7 @@
 
 Server 2022／2025 的 CI **不能取代** Windows 10／11／Server 2012／2016 實機及終端測試。
 各 PowerShell 7 版本另有自身的作業系統支援範圍，本專案不會延長其支援。
-舊系統還需要適當修補、TLS 設定與根憑證，才能連線至現代 HTTPS 站台。
-程式不提供略過 TLS 驗證的選項。
+舊系統連線至現代 HTTPS 站台仍需適當修補與 TLS 設定；使用 `cert=verify` 時也需要適當的根憑證。
 
 ### 避免終端亂碼
 
@@ -66,119 +76,98 @@ RTT 歷史使用數字 `1..8` 而非 Unicode 方塊；
 
 ## 監控目標
 
-內嵌清單與選用設定範例均以 `ifconfig.blackair.io` 作為四協定的成功代表：
+內嵌清單與選用設定均以 `ifconfig.blackair.io` 作為 ICMP、TCP、HTTP、HTTPS 的範例端點：
 
 ```text
 blackair-icmp  ifconfig.blackair.io
-blackair-tcp   ifconfig.blackair.io          via=tcp port=443
-blackair-http  http://ifconfig.blackair.io/ via=http port=80
-blackair-https https://ifconfig.blackair.io/ via=https port=443
-blackair-https https://ifconfig.blackair.io/ip via=https port=443
+blackair-tcp   ifconfig.blackair.io via=tcp port=443
+blackair-http  ifconfig.blackair.io/,200 via=http port=80
+blackair-https ifconfig.blackair.io via=https port=443 cert=verify
+blackair-https ifconfig.blackair.io/ip,. via=https port=443 cert=verify
 ```
 
-2026 年 11 月 27 日從開發環境實測：收到 ICMP echo reply、成功連線 TCP 443，
-HTTP 與 HTTPS（包含 `/ip`）的最終回應皆為 **200**，HTTPS 保留正常憑證驗證。
-公開服務可用性與各環境的 ICMP／TLS 政策不同，這些範例不是成功保證，也不是自動測試的外部相依。
+兩列 HTTPS 分別檢查 TLS 交握與 `/ip` 回應是否含有 IPv4 位址常見的句點。
+公開服務的行為與各環境的網路政策可能不同，自動測試不依賴這些端點。
 
 ### 故意失敗的範例
 
 內嵌與選用設定也會啟用以下目標，方便比較正常與失敗的執行結果：
 
 ```text
-fail-dns  no-such-host.invalid
+fail-dns  1.1.1.1 via=dns port=53 no-such-host.invalid,*
 fail-port ifconfig.blackair.io via=tcp port=81
 ```
 
 | 目標 | 預期失敗原因 | 修正方式 |
 |---|---|---|
-| `fail-dns` | `.invalid` 為無效名稱保留網域，一般 DNS 解析會失敗 | 改成真實主機名稱，例如 `ifconfig.blackair.io`；真實名稱也失敗時檢查 DNS 設定 |
+| `fail-dns` | 保留網域 `.invalid` 不會有 A 記錄 | 改查真實名稱，並選用 UDP／TCP 都可連線的解析器 |
 | `fail-port` | 故意使用不同於正常 TCP 範例 443 的連接埠 81；未監聽時可能拒絕連線，防火牆也可能導致逾時 | 改成實際服務連接埠，例如 443，並檢查服務監聽、路由與防火牆 |
 
-2026 年 11 月 27 日的開發環境分別觀察到名稱解析錯誤與逾時。
-公開連接埠不保證永遠關閉；若日後 port 81 有服務，此範例也可能成功。
-錯誤細節會隨作業系統與網路而異。這些目標會顯示失敗 `X`，
-但不妨礙其他目標繼續監控；示範後可刪除或註解這兩列。
+公開連接埠不保證永遠關閉。這些範例展示執行時探測失敗（`X`），不妨礙其他目標繼續監控。
 
 執行時探測失敗與**設定格式錯誤**不同。
-例如 `bad-port localhost via=tcp port=70000` 或 `bad-url https:///`
-會讓程式在啟動時停止，並顯示來源及行號；這類錯誤設定並未啟用在預設範例中。
-請先將連接埠修正為 1..65535，或提供完整 HTTP／HTTPS URL，再重新啟動。
+例如 `bad-port localhost via=tcp port=70000` 會讓程式停止啟動，並顯示來源及行號；
+這類錯誤設定並未啟用在預設範例中。
 
 ### 設定語法
 
-內嵌內容與選用 UTF-8 設定檔使用**同一個嚴格解析器**。
-以下為其他語法示例，請替換為自己的端點：
+內嵌與獨立設定檔使用同一個嚴格解析器，欄位以空格或 Tab 分隔：
 
-```text
-# name        address                         options
-gateway       192.0.2.1
-loopback-v6   ::1
-dns           dns.example.com                  via=icmp
----
-database      db.example.com                   via=tcp port=1433
-health        http://localhost:8080/health
-website       https://example.com/              via=https
-```
+| 協定 | 寫法 | 成功條件 |
+|---|---|---|
+| ICMP | `name HOST` | 收到 echo reply |
+| TCP | `name HOST via=tcp port=N` | TCP 連線成功 |
+| HTTP | `name HOST/PATH,CODE via=http port=N` | GET 回傳指定狀態碼 `CODE`（100..599） |
+| HTTPS | `name HOST via=https port=N [cert=verify\|skip] [SNI]` | TLS 交握成功 |
+| HTTPS | `name HOST/PATH,TEXT via=https port=N [cert=verify\|skip] [SNI]` | GET 回傳 200 且本文包含 `TEXT`（區分大小寫） |
+| DNS | `name HOST via=dns port=N NAME,PREFIX` | UDP 與 TCP 均回傳 A 記錄，每筆都符合前綴；`*` 接受任意非空 A 答案 |
 
-- 以空格或 Tab 分隔：`name address [via=protocol] [port=number]`。
-- 名稱為顯示標籤，可以重複；每列的探測、統計與歷史互相獨立，
-  包括上面兩個同名 `blackair-https` URL。長度 1..64，僅接受 ASCII 字母、數字、`_`、`-`、`.`，
-  並以字母或數字開頭。結尾句點、Windows 裝置保留名稱及路徑字元會被拒絕，
-  確保名稱可安全用於日誌檔名。
-- 主機名稱、IPv4／IPv6 位址預設使用 ICMP；TCP 必須指定 `via=tcp port=1..65535`。
-  TCP 檢查會建立完整連線，不是 raw SYN 探測。
-- 完整 `http://` 或 `https://` URL 會自動選擇協定；
-  若明確指定 `via=http`／`via=https`，必須與 URL scheme 一致。
-  HTTP 連接埠可寫在 URL 內，也可使用 `port=1..65535`。
-  URL 未明確寫出連接埠時，由選項指定實際請求連接埠；
-  兩處都有指定時必須一致，即使 URL 明確寫的是預設連接埠也不例外，
-  衝突時會附來源及行號報錯。路徑、query 與 fragment 均保留。
-  IPv6 URL 使用方括號，例如 `http://[::1]:8080/`。
-  不接受內含帳號密碼的 URL。
-- `---`（三個以上連字號）加入群組分隔列，也占一列捲動範圍。
-  空白行與整行 `#` 註解會被忽略；目標後方可加 `; # comment`，URL 的 `#fragment` 會保留。
-- 不支援的 SSH／relay、SNMP、來源／介面、netns、VRF 及未知選項，
-  會**明確報錯並附來源與行號**。連接埠／URL 不合法、重複選項、缺少位址或沒有實際目標也會報錯。
-  相較舊解析器，這是刻意採取的嚴格行為，不會悄悄退回 ICMP。
+- 非 ICMP 探測必須明寫 `port=N`（1..65535）；ICMP 不寫 `via=`。
+  帶 URL scheme、缺少連接埠或使用 `via=icmp` 均會報錯並附來源及行號。
+- 位址之後，選項與單一位置參數（HTTPS 的 SNI 或 DNS 的 `NAME,PREFIX`）順序不限。
+  HTTP／HTTPS 以第一個 `/` 切出路徑，再以路徑後第一個逗號切出預期值。
+  IPv6 位址加路徑時使用方括號，例如 `[2001:db8::1]/health,200`。
+- HTTPS 預設 `cert=skip`，不驗證伺服器身分；`cert=verify` 要求憑證可信，
+  且名稱符合 `SNI`（未指定時用 `HOST`）。即使略過驗證也會使用指定的 SNI，
+  兩種模式都不會變更全域 TLS 或憑證政策。
+- 預設 `expect=ok`。加上 `expect=fail` 會反轉整個探測結果：預期的失敗算成功、
+  RTT 為零；意外成功則計為失敗。
+- 空白行及整行 `#` 註解會被忽略，`---` 為群組分隔線。
+  名稱可重複；限 1..64 個 ASCII 字母、數字、`_`、`-` 或 `.`，
+  須以字母或數字開頭，不得以句點結尾，也不得使用 Windows 裝置保留名稱。
+- 不支援的選項（包括 relay／source）、重複選項與未知選項一律報錯。
 
 ## 探測與計時
 
-| 協定 | 成功條件 | 計時範圍 |
-|---|---|---|
-| ICMP | 收到狀態為 `Success` 的 echo reply | 回應所記錄的往返時間 |
-| TCP | 成功建立連線 | DNS 與 TCP connect，包含不同位址重試 |
-| HTTP／HTTPS | **最終回應為 200..399** | 從 GET 到最終回應標頭，包含 DNS、TCP、TLS 與重新導向 |
+ICMP 回報 echo reply 的往返時間；服務探測只回報成功建立 TCP 連線的時間，
+不計入輪詢延遲、主機名稱解析或應用層檢查。TCP 連線上限為 **2 秒**；整體探測期限包含主機名稱解析，
+預設 ICMP **2 秒**、其他協定 **3 秒**。IP 字面值不做名稱解析。
 
-HTTP 使用 `ResponseHeadersRead`，**不會**下載或等待完整回應本文。
-HTTP 400..599 視為失敗，終端與日誌會顯示狀態碼。
-自動重新導向最多 **5 次**；到達上限時，不同執行階段可能回傳最終 3xx
-（依上述規則仍視為成功），或回報重新導向錯誤。
-HTTPS 採平台正常憑證驗證與預設 TLS，不設定全域憑證 callback、不變更全域 TLS，也不提供 bypass。
+HTTP 只檢查第一個回應的狀態碼，不讀取本文或跟隨重新導向。
+HTTPS 若指定路徑，則另讀取本文，直到找到預期文字或讀完回應。
 
-每次探測有各自的期限，預設 **3 秒，包含 DNS**。
-程式逐筆輪詢已完成的 task，不使用 `WaitAll`，所以慢目標不會灌大其他目標的 RTT。
-TCP／HTTP 計時受主迴圈輪詢粒度影響，通常約 10 ms，主機負載可能增加排程延遲。
-
-預設循序探測；`-AsyncMode` 會同時啟動該輪全部目標。
+預設同時探測全部目標；`-Sync` 改為逐一探測。`-AsyncMode` 僅為相容而保留，不影響探測模式。
 `-Interval` 預設 **1 秒**，代表各輪開始時間的最小間距，不是慢速輪次完成後再額外等待一秒。
 不同輪次不會重疊；兩種模式在等待探測時都會處理鍵盤與終端尺寸變化。
 
 部分舊 .NET DNS 操作無法立即取消。逾時或重設後，程式丟棄結果、關閉自己建立的網路資源，
 且每個目標最多保留**一個**未完成 task。
-尚未收尾時顯示 `Previous probe still finishing`，避免持續累積背景工作；
-晚到的 fault 會被觀察，HTTP response 也會在重試前釋放。
+尚未收尾時顯示 `Previous probe still finishing`，避免累積背景工作；晚到的錯誤會在重試前處理。
 
 ## 畫面與操作
 
 | 按鍵 | 功能 |
 |---|---|
-| 上／下方向鍵 | 捲動**目標清單**，不是 RTT 歷史 |
+| 上／下方向鍵或 `k`／`j` | 捲動目標清單一列 |
+| Page Up／Page Down | 捲動一頁 |
+| Home／End | 跳到第一頁／最後一頁 |
 | R | 取消目前輪次並重設所有目標統計 |
 | Q／Ctrl+C | 停止探測、釋放資源並還原終端狀態 |
 
 標題與可見列範圍固定顯示；畫面外的目標仍繼續探測，群組分隔列隨清單捲動。
 視窗縮放會限制捲動偏移、清除舊列並裁切窄畫面。
-寬度達 110 欄時顯示位址欄，窄畫面優先保留統計。
+寬度達 80 欄時顯示位址欄：服務顯示 `host:port`，IPv6 服務顯示 `[v6]:port`，
+ICMP 只顯示主機；負向目標以 `!` 開頭。
 視窗太矮會提示放大，但仍接受按鍵；最後一欄與最後一列保留不繪製，避免終端自動捲動。
 
 `LOSS%` 計算失敗比例；`AVG` 只平均**成功**的 RTT；
@@ -187,7 +176,7 @@ TCP／HTTP 計時受主迴圈輪詢粒度影響，通常約 10 ms，主機負載
 待完成探測以 `>` 標示，可用 `-BlinkArrow` 讓標記閃爍。
 
 歷史由新到舊排列，每個目標最多保留 **256** 筆：
-成功值為 `min(8, floor(RTT / Scale) + 1)`，失敗為 `X`。
+成功值為 `min(8, floor(RTT / Scale) + 1)`，失敗為 `X`，預期的失敗為 `-`。
 使用 `-Scale 10` 時，0 至未滿 10 ms 顯示 `1`、10 至未滿 20 ms 顯示 `2`、70 ms 以上顯示 `8`。
 
 ## 參數
@@ -197,20 +186,19 @@ TCP／HTTP 計時受主迴圈輪詢粒度影響，通常約 10 ms，主機負載
 | `-ConfigFile` | 內嵌目標 | 選用設定檔，也可作為位置參數傳入 |
 | `-Scale`、`-s` | 10 | RTT 數字區間寬度，單位毫秒，須為正整數 |
 | `-Interval` | 1 | 輪次開始間距，0.01..86400 秒 |
-| `-Timeout` | 3 | 單次探測期限，0.01..86400 秒 |
-| `-AsyncMode`、`-a` | 關閉 | 同時探測多個目標 |
+| `-Timeout` | ICMP 1，其他 3 | 覆寫單次探測期限，0.01..86400 秒 |
+| `-Sync` | 關閉 | 逐一探測 |
+| `-AsyncMode`、`-a` | 無效果 | 相容用參數 |
 | `-BlinkArrow`、`-b` | 關閉 | 閃爍待完成探測標記 |
-| `-LogDir`、`-l` | 無 | 每個目標附加寫入 JSONL 日誌，同名標籤使用不同檔名 |
+| `-LogDir`、`-l` | 無 | 每個目標附加寫入文字日誌 |
 | `-Help`、`-h` | 關閉 | 顯示說明，也接受 `--help` |
 
-每行 JSON 日誌包含帶 UTC offset 的時間戳、目標名稱／位址、協定、成功與否、
-RTT、平均值、探測次數、失敗次數、HTTP 狀態及錯誤細節。
-同名目標第一列使用 `<name>.jsonl`，後續列依設定順序加上 `-2`、`-3` 等尾碼，
+每行格式為 `yyyy-MM-dd HH:mm:ss.ffffff RTT AVG SNT`，使用本地時間及毫秒，檔案無副檔名。
+同名目標第一列使用 `<name>`，後續列依設定順序加上 `-2`、`-3` 等尾碼，
 並跳過任何設定標籤已占用的名稱（不分大小寫）。
-因此兩個 HTTPS 範例分別寫入 `blackair-https.jsonl` 與 `blackair-https-2.jsonl`，
+因此兩個 HTTPS 範例分別寫入 `blackair-https` 與 `blackair-https-2`，
 不會混用記錄；跨次執行附加日誌時，請維持設定順序一致。
 寫入失敗會停止監控並報錯，不會默默丟失資料。
-日誌可能含內部位址與 URL，請妥善保護。
 
 ## 開發與驗證
 
@@ -227,11 +215,11 @@ Invoke-ScriptAnalyzer ./pingpongman.ps1 -Settings @{
 }
 ```
 
-測試使用可控制的 task 完成狀態與本機 TCP／HTTP／TLS 服務，不依賴公開網際網路端點。
+測試使用可控制的 task 完成狀態與本機 TCP／HTTP／TLS／DNS 服務，不依賴公開網際網路端點。
 捲動範圍與按鍵計算不需要真正終端；`Fuzz` 涵蓋產生式解析器與有界狀態案例。
 真正 ICMP 測試因權限／防火牆差異標記為 `Network`。
 
-交付前，仍應在實際 Windows 目標機器人工確認：只帶單檔啟動、四種協定及
+交付前，仍應在實際 Windows 目標機器人工確認：只帶單檔啟動、五種協定及
 受信任／不受信任 HTTPS、多於可見列的上下捲動、慢 DNS／探測期間捲動、
 縮成窄／矮視窗、忙碌時重設、Q／Ctrl+C 結束，以及原始終端狀態還原。
 請記錄實際作業系統、PowerShell／.NET 版本與終端主機，不可由 CI runner 名稱推論覆蓋範圍。

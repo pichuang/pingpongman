@@ -1,0 +1,3 @@
+python/*.conf
+!python/pingpongman.conf
+__pycache__/
